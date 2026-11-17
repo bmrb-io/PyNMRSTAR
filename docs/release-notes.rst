@@ -6,10 +6,8 @@ Release notes
 
 Minor improvements:
 
-- ``import pynmrstar`` takes around a third of the time it did. ``requests`` is now imported the first time something
-  is fetched from the network, such as by :py:meth:`pynmrstar.Entry.from_database`, rather than when pynmrstar is
-  imported. Importing it took longer than the rest of pynmrstar put together, which slowed the start of every
-  script that uses pynmrstar, especially from a network file system.
+- ``import pynmrstar`` is about three times as fast, as ``requests`` is now only imported when needed.
+- Minor parser improvements in worst-case scenarios.
 
 3.6.2
 ~~~~~
