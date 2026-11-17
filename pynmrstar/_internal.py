@@ -15,14 +15,14 @@ from pathlib import Path
 from typing import Dict, Union, IO, List, Optional, Tuple
 from urllib.error import URLError
 
-import requests
-
 import pynmrstar
 
 __version__: str = version("pynmrstar")
 
-# Create a session to reuse for the duration of the program run
-_session = requests.session()
+# A session to reuse for the duration of the program run. It is created on first use, as are the imports of
+#  requests in the functions below: importing requests (and urllib3, and the SSL context it preloads) takes
+#  longer than the whole of the rest of pynmrstar, and most programs never touch the network.
+_session = None
 
 logger = logging.getLogger('pynmrstar')
 
@@ -76,7 +76,10 @@ def _get_url_reliably(url: str, wait_time: float = 10, raw: bool = False, timeou
     backoff if rate limited. Fails immediately on 4xx errors that are not 403."""
 
     global _session
+    import requests
 
+    if _session is None:
+        _session = requests.session()
     try:
         response = _session.get(url, timeout=timeout,
                                 headers={'Application': f'PyNMRSTAR {__version__}'})
@@ -112,6 +115,8 @@ def _get_entry_from_database(entry_num: Union[str, int],
                              schema: 'pynmrstar.Schema' = None) -> 'pynmrstar.Entry':
     """ Fetches an entry from the API (or falls back to the FTP site) in
     as reliable and robust a way as possible. Used by Entry.from_database(). """
+
+    import requests
 
     entry_num = str(entry_num).strip()
     # The API looks chemcomps up case-sensitively, by their uppercase PDB ligand code ('chemcomp_ATP'), so
@@ -329,6 +334,8 @@ def _fetch_dictionary(source: str) -> Tuple[Dict[str, str], str]:
     """Read a whole distribution from a URL base or local directory, and return
     it with the version it contains. Raises ``ValueError`` if it cannot be
     read."""
+
+    import requests
 
     try:
         fetched = read_dictionary_directory(source)

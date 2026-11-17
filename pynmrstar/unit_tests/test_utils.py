@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os
+import subprocess
+import sys
 import unittest
 
 from pynmrstar import utils, definitions, Entry
@@ -59,3 +61,19 @@ class TestUtils(unittest.TestCase):
         # Test reading from https locations
         raw_api_url = "https://api.bmrb.io/v2/entry/15000?format=rawnmrstar"
         self.assertEqual(Entry.from_string(_interpret_file(raw_api_url).read()), database_entry)
+
+    def test_requests_imported_lazily(self):
+        """Importing pynmrstar mustn't import requests, which takes longer than the rest of pynmrstar put
+        together. Only fetching something from the network should."""
+
+        child = (
+            "import sys\n"
+            "import pynmrstar\n"
+            "pynmrstar.Entry.from_string('data_1 save_a _A.b 1 save_')\n"
+            "print('requests' in sys.modules)\n"
+        )
+        package_parent = os.path.dirname(os.path.dirname(os.path.abspath(utils.__file__)))
+        result = subprocess.run([sys.executable, '-c', child], cwd=package_parent,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'False')
