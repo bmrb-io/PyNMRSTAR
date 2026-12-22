@@ -644,6 +644,11 @@ class Entry(object):
         Also repairs saveframe labels and the references to them, re-assigns ID
         tag values, and updates tag links to ID values.
 
+        Saveframes are numbered 1, 2, 3, ... in each category, unless there is a
+        reference to one which isn't in the entry and another would be given its
+        number. That would make it a reference to the wrong saveframe, so the
+        category keeps the numbers it has, and a warning is logged.
+
         Note that the framecode repairs mean normalizing an entry can *remove* a
         validation finding -- ``validate_full()`` reports a ``Sf_framecode`` that
         disagrees with its saveframe's name, and this fixes exactly that. Run
@@ -663,9 +668,10 @@ class Entry(object):
         # Sort the saveframes according to ID, if an ID exists. Otherwise, still sort by category
         ordering = my_schema.category_order
 
-        def sf_key(_: saveframe_mod.Saveframe) -> [int, Union[int, float]]:
+        def sf_key(_: saveframe_mod.Saveframe) -> Tuple[Union[int, float], Union[int, float], bool]:
             """ Helper function to sort the saveframes.
-            Returns (category order, saveframe order) """
+            Returns (category order, saveframe order, whether there is no ID tag). A saveframe without the tag can't
+            be given a number, so it goes after one with a blank ID, which can and so would be before it next time. """
 
             # If not a real category, generate an artificial but stable order > the real saveframes
             try:
@@ -686,7 +692,7 @@ class Entry(object):
                 # only ever be one saveframe of that category, the sort order for it can be any value.
                 pass
 
-            return category_order, saveframe_id
+            return category_order, saveframe_id, not _.get_tag("ID")
 
         def loop_key(_) -> Union[int, float]:
             """ Helper function to sort the loops."""
@@ -741,8 +747,9 @@ class Entry(object):
         # id() of a saveframe -> its original number, and the one it has been given
         local_ids: Dict[int, Tuple[Any, Any]] = {}
 
-        # Label tag -> the ID tag which goes with it, as worked out by id_tag_for()
-        id_tags: Dict[str, Optional[str]] = {}
+        # Label tag -> the ID tag which goes with it, as worked out by id_tag_for(). Kept with the schema, as finding
+        #  one means going through all of its tags.
+        id_tags: Dict[str, Optional[str]] = my_schema._label_id_tags
 
         def id_tag_for(label: str, tags: Sequence[str]) -> Optional[str]:
             """ The one of the given tags which holds the ID of the saveframe the label tag names. A category
@@ -755,8 +762,11 @@ class Entry(object):
                 foreign_table = my_schema.schema[label]['Foreign Table']
                 prefix = label.rsplit('.', 1)[0] + '.'
                 matches = [candidate for candidate, candidate_schema in my_schema.schema.items()
-                           if candidate.startswith(prefix) and candidate_schema['Foreign Table'] == foreign_table and
-                           candidate_schema['Foreign Column'] == 'ID' and candidate_schema['entryIdFlg'] != 'Y']
+                           if candidate.startswith(prefix) and
+                           # Tags added with Schema.add_tag() don't have these
+                           candidate_schema.get('Foreign Table') == foreign_table and
+                           candidate_schema.get('Foreign Column') == 'ID' and
+                           candidate_schema.get('entryIdFlg') != 'Y']
                 id_tags[label] = max(matches, key=lambda _: _shared_decoration(label, _), default=None)
             return id_tags[label] if id_tags[label] in tags else None
 
@@ -792,12 +802,56 @@ class Entry(object):
         ids_from_rows = {frame: (parent, value) for frame, (parent, value) in ids_from_rows.items()
                          if claims[(f'_{parent}'.lower(), str(value))] == 1}
 
+        # id() of a saveframe -> the number to give it: 1, 2, 3, ... in each category
+        numbers: Dict[int, Any] = {}
+        # The same, for the categories in which that changes a number a saveframe has. The key is the ID tag.
+        renumbered: Dict[str, List['saveframe_mod.Saveframe']] = {}
+        original_numbers: Dict[int, Any] = {}
+        for each_category in categories:
+            for number, each_frame in enumerate(self.get_saveframes_by_category(each_category), 1):
+                numbers[id(each_frame)] = number
+                id_tag = f'{each_frame.tag_prefix}.id'.lower()
+                id_schema = my_schema.schema.get(id_tag)
+                if not id_schema or id_schema.get('lclSfIdFlg') != 'Y' or id_schema.get('entryIdFlg') == 'Y' or \
+                        id_schema.get('BMRB data type') != 'int':
+                    continue
+                original = next(iter(each_frame.get_tag('ID')), None)
+                if original in definitions.NULL_VALUES:
+                    original = ids_from_rows.get(id(each_frame), (None, None))[1]
+                original_numbers[id(each_frame)] = original
+                if original not in definitions.NULL_VALUES and str(original) != str(number):
+                    renumbered.setdefault(id_tag, [])
+        if renumbered:
+            for each_frame in self._frame_list:
+                if id(each_frame) in original_numbers:
+                    renumbered.get(f'{each_frame.tag_prefix}.id'.lower(), []).append(each_frame)
+
+            for id_tag, missing in self._references_to_missing(renumbered, original_numbers, id_tag_for, holds_own_id,
+                                                               my_schema).items():
+                frames = renumbered[id_tag]
+                captured = {value: tag for value, tag in missing.items()
+                            if value in {str(numbers[id(_)]) for _ in frames}}
+                if not captured:
+                    continue
+                # Another saveframe would get the number, and the reference would become one to it
+                described = ', '.join(f'{captured[_]} {_}' for _ in sorted(captured, key=int))
+                logger.warning(f"Not renumbering the {frames[0].category} saveframes, as there are references to ones "
+                               f"which don't exist and they would become references to others: {described}")
+                # Any which have no number get one which nothing has, and nothing refers to
+                in_use = [str(original_numbers[id(_)]) for _ in frames] + list(missing)
+                unused = max((int(_) for _ in in_use if _.isdecimal()), default=0) + 1
+                for each_frame in frames:
+                    numbers[id(each_frame)] = original_numbers[id(each_frame)]
+                    if numbers[id(each_frame)] in definitions.NULL_VALUES:
+                        numbers[id(each_frame)] = unused
+                        unused += 1
+
         # Reassign the ID tags first
         for each_category in categories:
 
             # First in the saveframe tags
-            id_counter: int = 1
             for each_frame in self.get_saveframes_by_category(each_category):
+                new_number = numbers[id(each_frame)]
                 for tag in each_frame.tags:
                     tag_schema = my_schema.schema.get(f"{each_frame.tag_prefix}.{tag[0]}".lower())
                     if not tag_schema:
@@ -814,8 +868,8 @@ class Entry(object):
                         # Must be an integer to avoid renumbering the chem_comp ID, for example
                         elif tag_schema['BMRB data type'] == "int":
                             prev_tag = tag[1]
-                            local_ids.setdefault(id(each_frame), (prev_tag, id_counter))
-                            tag[1] = str(id_counter) if isinstance(prev_tag, str) else id_counter
+                            local_ids.setdefault(id(each_frame), (prev_tag, new_number))
+                            tag[1] = str(new_number) if isinstance(prev_tag, str) else new_number
                             # A saveframe which had no ID cannot have been referred to by it, and a blank
                             # reference is not a reference to it: mapping '.' would point every blank reference
                             # at the last saveframe numbered.
@@ -828,12 +882,11 @@ class Entry(object):
                         mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{tag[1]}'] = tag[1]
 
                 # There may not be an ID tag, but the rows of its loops still have to say which saveframe they're in
-                local_ids.setdefault(id(each_frame), (None, id_counter))
+                local_ids.setdefault(id(each_frame), (None, new_number))
 
                 # If they said which that was, references to that number are to this saveframe
                 if id(each_frame) in ids_from_rows:
                     parent, value = ids_from_rows[id(each_frame)]
-                    new_number = local_ids[id(each_frame)][1]
                     mapping[f'{parent}.{value}'] = str(new_number) if isinstance(value, str) else new_number
 
                 # Then in the loop
@@ -869,7 +922,6 @@ class Entry(object):
                                         row[x] = str(parent_id_value)
                                     else:
                                         row[x] = parent_id_value
-                id_counter += 1
 
         # Now fix any other references
         for saveframe in self:
@@ -1013,6 +1065,69 @@ class Entry(object):
         # Renumber every loop's row-index column, and rewrite the references
         # to the numbers that change. See _renumber_row_indexes().
         self._renumber_row_indexes(my_schema)
+
+    def _references_to_missing(self, id_tags: Dict[str, List['saveframe_mod.Saveframe']], numbers: Dict[int, Any],
+                               id_tag_for: Callable, holds_own_id: Callable,
+                               schema: Schema) -> Dict[str, Dict[str, str]]:
+        """The references in the entry to saveframes which aren't in it, for
+        the given ID tags: ID tag -> number -> the first tag which has it.
+
+        A reference beside a label which names a saveframe with an ID isn't
+        included, as it is going to be set from that. ``numbers`` has the
+        original number of each saveframe, and the functions are those of
+        :meth:`normalize`, which this is part of."""
+
+        null_values = definitions.NULL_VALUES
+        known = {id_tag: {str(numbers[id(_)]) for _ in frames} for id_tag, frames in id_tags.items()}
+        missing: Dict[str, Dict[str, str]] = {}
+
+        # Labels which supply an ID. One which is blank is about to be given a number, if it is one.
+        supplies_id = set()
+        for saveframe in self._frame_list:
+            frame_id = saveframe.get_tag('ID')
+            if frame_id and (frame_id[0] not in null_values or id(saveframe) in numbers):
+                supplies_id.add(f'${saveframe.name}')
+
+        def check(category: Optional[str], names: Sequence[str], rows: Sequence[Sequence[Any]],
+                  frame: Optional['saveframe_mod.Saveframe']) -> None:
+            """ Goes through a loop, or the tags of a saveframe as a loop of one row (with no frame). """
+
+            tags = [f'{category}.{_}'.lower() for _ in names]
+            labels: Optional[Dict[str, int]] = None
+            for x, tag in enumerate(tags):
+                tag_schema = schema.schema.get(tag)
+                if not tag_schema or not tag_schema.get('Foreign Table') or tag_schema['Sf pointer'] == 'Y':
+                    continue
+                id_tag = f"_{tag_schema['Foreign Table']}.{tag_schema['Foreign Column']}".lower()
+                if id_tag not in known:
+                    continue
+                if frame is None:
+                    # It's numbered rather than being a reference
+                    if tag_schema['lclSfIdFlg'] == 'Y':
+                        continue
+                # All of the rows of a saveframe with no ID are given its new one
+                elif holds_own_id(tag_schema, frame) and next(iter(frame.get_tag('ID')), None) in null_values:
+                    continue
+
+                if labels is None:
+                    labels = {}
+                    for position, label in enumerate(tags):
+                        label_schema = schema.schema.get(label)
+                        if label_schema and label_schema.get('Foreign Table') and \
+                                label_schema['Foreign Column'] == 'Sf_framecode':
+                            labels[id_tag_for(label, tags)] = position
+                label_position = labels.get(tag)
+                for row in rows:
+                    if row[x] in null_values or str(row[x]) in known[id_tag] or \
+                            (label_position is not None and row[label_position] in supplies_id):
+                        continue
+                    missing.setdefault(id_tag, {}).setdefault(str(row[x]), tag_schema['Tag'])
+
+        for saveframe in self._frame_list:
+            check(saveframe.tag_prefix, [_[0] for _ in saveframe.tags], [[_[1] for _ in saveframe.tags]], None)
+            for loop in saveframe:
+                check(loop.category, loop.tags, loop.data, saveframe)
+        return missing
 
     def _renumber_row_indexes(self, schema: Schema) -> None:
         """Renumber every loop's row-index column 1, 2, 3, … and rewrite the

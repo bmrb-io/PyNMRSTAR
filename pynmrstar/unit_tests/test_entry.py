@@ -5,7 +5,7 @@ import unittest
 from copy import deepcopy as copy
 from pathlib import Path
 
-from pynmrstar import Entry, Saveframe, Loop, Severity, repair, utils
+from pynmrstar import Entry, Saveframe, Loop, Schema, Severity, repair, utils
 from pynmrstar.exceptions import ParsingError
 
 our_path = os.path.dirname(os.path.realpath(__file__))
@@ -868,6 +868,84 @@ class TestEntry(unittest.TestCase):
                          {'a': ['2', '2'], 'b': ['1'], 'shifts': ['5']})
         self.assertEqual(normalized(('a', '.', ['5']), ('b', '.', ['5']), shifts=['5']),
                          {'a': ['1'], 'b': ['2'], 'shifts': ['5']})
+
+    def _entry_with_entities(self, *entities, references):
+        """An entry with the given entities, as (name, ID), and a loop with the
+        given references to them, as (Entity_ID, Entity_label)."""
+
+        entry = Entry.from_scratch('1')
+        for name, number in entities:
+            self._add_frame(entry, 'entity', 'Entity', name, *([] if number == 'no tag' else [['ID', number]]),
+                            Entity_comp_index=[['ID', 'Entity_ID'], ['1', '.' if number == 'no tag' else number]])
+        self._add_frame(entry, 'assembly', 'Assembly', 'assembly', ['ID', '1'],
+                        Entity_assembly=[['ID', 'Entity_ID', 'Entity_label'],
+                                         *([str(at), *_] for at, _ in enumerate(references, 1))])
+        return entry
+
+    def test_normalize_does_not_give_a_saveframe_the_number_of_a_missing_one(self):
+        """A reference to a saveframe which isn't there must not become one to
+        another. The saveframes keep their numbers, and that is logged."""
+
+        def normalized(*entities, references):
+            entry = self._entry_with_entities(*entities, references=references)
+            entry.normalize()
+            once = str(entry)
+            entry.normalize()
+            self.assertEqual(str(entry), once)
+            for name, _ in entities:
+                if entry[name].get_tag('ID'):
+                    self.assertEqual(entry[name]['_Entity_comp_index'].get_tag('Entity_ID'), entry[name].get_tag('ID'))
+            return ([entry[name].get_tag('ID') for name, _ in entities],
+                    entry['assembly']['_Entity_assembly'].get_tag('Entity_ID'))
+
+        with self.assertLogs('pynmrstar', level='WARNING') as logs:
+            self.assertEqual(normalized(('b', '2'), ('c', '3'), references=[('1', '.'), ('2', '.'), ('3', '.')]),
+                             ([['2'], ['3']], ['1', '2', '3']))
+        warnings = [_ for _ in logs.output if 'Not renumbering' in _]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn('entity saveframes', warnings[0])
+        self.assertIn('_Entity_assembly.Entity_ID 1', warnings[0])
+
+        with self.assertLogs('pynmrstar', level='WARNING'):
+            # One without a number gets one which nothing has or refers to
+            self.assertEqual(normalized(('b', '2'), ('c', '.'), references=[('1', '.'), ('3', '.'), ('2', '.')]),
+                             ([['2'], ['4']], ['1', '3', '2']))
+            self.assertEqual(normalized(('c', 'no tag'), ('b', '2'), references=[('1', '.'), ('2', '.')]),
+                             ([[], ['2']], ['1', '2']))
+
+        # The label says which one it is, so nothing would become a reference to another
+        self.assertEqual(normalized(('b', '2'), ('c', '3'), references=[('1', '$c'), ('2', '.')]),
+                         ([['1'], ['2']], ['2', '1']))
+        # Unless it is to a missing one too
+        with self.assertLogs('pynmrstar', level='WARNING'):
+            self.assertEqual(normalized(('b', '2'), ('c', '3'), references=[('1', '$a'), ('2', '.')]),
+                             ([['2'], ['3']], ['1', '2']))
+        # No saveframe would get the number
+        self.assertEqual(normalized(('b', '2'), ('c', '3'), references=[('7', '.'), ('2', '.')]),
+                         ([['1'], ['2']], ['7', '1']))
+        # There isn't one with a number to change, so this is just an entry whose saveframes were never numbered
+        self.assertEqual(normalized(('a', '.'), references=[('1', '.')]), ([['1']], ['1']))
+
+    def test_normalize_numbers_a_saveframe_with_no_id_tag_last(self):
+        """It can't be given a number, so another which can be must not be
+        numbered after it, or it would be before it the next time."""
+
+        entry = self._entry_with_entities(('a', 'no tag'), ('b', '.'), references=[('.', '$b')])
+        entry.normalize()
+        once = str(entry)
+        self.assertEqual(entry['b'].get_tag('ID'), ['1'])
+        self.assertEqual(entry['a']['_Entity_comp_index'].get_tag('Entity_ID'), ['2'])
+        entry.normalize()
+        self.assertEqual(str(entry), once)
+
+    def test_normalize_with_a_tag_added_to_the_schema(self):
+        """Schema.add_tag() doesn't set most of what the dictionary does."""
+
+        schema = Schema()
+        schema.add_tag('_Entity_assembly.Added', 'VARCHAR(100)', True, 'assembly', True)
+        entry = self._entry_with_entities(('a', '1'), ('b', '2'), references=[('.', '$b')])
+        entry.normalize(schema=schema)
+        self.assertEqual(entry['assembly']['_Entity_assembly'].get_tag('Entity_ID'), ['2'])
 
     def test_normalize_still_follows_a_renumbered_saveframe(self):
         """A reference which isn't blank follows the saveframe it names, when

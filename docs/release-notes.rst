@@ -29,6 +29,9 @@ Bug fixes:
     it was, and so naming the wrong experiment. (Experiments have only been renumbered since 3.6.0, but this affected
     other loops before then, such as ``_Entity_assembly``.) If a reference could be to more than one row, or is to a row
     which isn't there and another row would get its number, the rows keep the numbers they have.
+  - If there is a reference to a saveframe which isn't there, and another saveframe would get its number, the saveframes
+    in that category keep the numbers they have and a warning is logged. Removing the first of two entities but not its
+    chemical shifts used to make them the other entity's.
   - Blank references to a saveframe stay blank. Those which the dictionary requires a value for were pointed at the last
     saveframe which had no ID. In 3.6.2 this included ``_Entity_assembly`` rows with a label for a ``chem_comp``.
   - The rows of a saveframe with no ID, or with the same ID as another, are given their own saveframe's new ID rather than
@@ -38,6 +41,7 @@ Bug fixes:
     both. A label whose own ID tag is missing no longer sets a different one.
   - Rows with an ``Ordinal`` are sorted by number even if one of them is blank. They were sorted as text, putting 10
     before 2 (and since 3.6.0, then renumbered in that order), or raised a ``TypeError`` if the blank was ``None``.
+  - A saveframe with no ID tag is sorted after one with a blank ID, so normalizing again doesn't renumber them.
   - A ``chem_comp`` with no ID tag no longer raises an ``IndexError``, and one with a blank ID doesn't blank its rows'.
 
 3.6.2

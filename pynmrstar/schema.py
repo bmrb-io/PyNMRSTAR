@@ -94,6 +94,8 @@ class Schema(object):
         self.conditional_rules: Dict[str, List[Dict[str, str]]] = {}
         # profile name -> resolved mandatory codes, built on demand
         self._profiles: Dict[str, Dict[str, Dict[str, str]]] = {}
+        # saveframe label tag (lowercase) -> the ID tag which goes with it, worked out on demand by Entry.normalize()
+        self._label_id_tags: Dict[str, Optional[str]] = {}
 
         self.schema_file = schema_file
         distribution: Optional[Dict[str, str]] = None
@@ -518,6 +520,7 @@ class Schema(object):
                                     "Nullable": null_allowed, "public": "Y",
                                     "SFCategory": sf_category, "Tag": tag,
                                     "Dictionary sequence": new_tag_pos}
+        self._label_id_tags.clear()
 
     @lru_cache(maxsize=1024, typed=True)
     def convert_tag(self, tag: str, value: Any) -> \
