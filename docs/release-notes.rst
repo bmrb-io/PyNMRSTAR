@@ -32,10 +32,10 @@ Bug fixes:
   - Blank references to a saveframe stay blank. Those which the dictionary requires a value for were pointed at the last
     saveframe which had no ID. In 3.6.2 this included ``_Entity_assembly`` rows with a label for a ``chem_comp``.
   - The rows of a saveframe with no ID, or with the same ID as another, are given their own saveframe's new ID rather than
-    another's.
+    another's. If the rows of a saveframe with no ID agree on what it was, references to that number follow it.
   - Where a loop has several labels for the same kind of saveframe, each sets its own ID. All of the IDs of an ``_Angle``
     or ``_Torsion_angle`` were set from its last label, and either of the citations in ``_Chem_shift_ref`` was used for
-    both.
+    both. A label whose own ID tag is missing no longer sets a different one.
   - Rows with an ``Ordinal`` are sorted by number even if one of them is blank. They were sorted as text, putting 10
     before 2 (and since 3.6.0, then renumbered in that order), or raised a ``TypeError`` if the blank was ``None``.
   - A ``chem_comp`` with no ID tag no longer raises an ``IndexError``, and one with a blank ID doesn't blank its rows'.

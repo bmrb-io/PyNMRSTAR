@@ -816,6 +816,59 @@ class TestEntry(unittest.TestCase):
         entry.normalize()
         self.assertEqual(frame['_Angle'].get_tag(ids), [['2', '3', '1'], ['3', '2', '1']])
 
+    def test_normalize_leaves_the_id_of_another_label_alone(self):
+        """A label whose own ID tag isn't in the loop says nothing about the
+        IDs which are, as they go with other labels."""
+
+        for label, value, expected in (('Indirect_shift_ratio_cit_label', '$citation_2', '1'),
+                                       ('Correction_val_cit_label', '$citation_2', '2')):
+            with self.subTest(label=label):
+                entry = Entry.from_scratch('1')
+                for number in ('1', '2'):
+                    self._add_frame(entry, 'citations', 'Citation', f'citation_{number}', ['ID', number])
+                frame = self._add_frame(entry, 'chem_shift_reference', 'Chem_shift_reference', 'reference', ['ID', '1'],
+                                        Chem_shift_ref=[['Atom_type', label, 'Correction_val_cit_ID'],
+                                                        ['H', value, '1']])
+                entry.normalize()
+                self.assertEqual(frame['_Chem_shift_ref'].get_tag('Correction_val_cit_ID'), [expected])
+
+    def test_normalize_rows_of_a_saveframe_with_no_id_which_have_one(self):
+        """The rows of a saveframe with no ID are still its rows whatever number
+        they have, and if they agree on one that nothing else has then references
+        to that number are to the saveframe."""
+
+        def normalized(*frames, shifts):
+            """ frames: (name, ID, the Entity_ID of each row). Returns the Entity_ID of each row by saveframe. """
+
+            entry = Entry.from_scratch('1')
+            for name, number, rows in frames:
+                self._add_frame(entry, 'entity', 'Entity', name, *([] if number == 'no tag' else [['ID', number]]),
+                                Entity_comp_index=[['ID', 'Entity_ID'],
+                                                   *([str(at), row] for at, row in enumerate(rows, 1))])
+            self._add_frame(entry, 'assigned_chemical_shifts', 'Assigned_chem_shift_list', 'shifts', ['ID', '1'],
+                            Atom_chem_shift=[['ID', 'Entity_ID'],
+                                             *([str(at), row] for at, row in enumerate(shifts, 1))])
+            entry.normalize()
+            result = {name: entry[name]['_Entity_comp_index'].get_tag('Entity_ID') for name, _, _ in frames}
+            result['shifts'] = entry['shifts']['_Atom_chem_shift'].get_tag('Entity_ID')
+            return result
+
+        # a is numbered after b, which has an ID
+        for null in ('.', '?', None, 'no tag'):
+            with self.subTest(null=null):
+                self.assertEqual(normalized(('a', null, ['1', '1', '.']), ('b', '2', ['2']), shifts=['1', '2', '.']),
+                                 {'a': ['2', '2', '2'], 'b': ['1'], 'shifts': ['2', '1', '.']})
+
+        # The number is the ID of another saveframe, so that's what references to it are to
+        self.assertEqual(normalized(('a', '.', ['2', '2']), ('b', '2', ['2']), shifts=['2']),
+                         {'a': ['2', '2'], 'b': ['1'], 'shifts': ['1']})
+
+        # The rows don't agree, or two saveframes have the same claim to a number: nothing says what 5 is
+        self.assertEqual(normalized(('a', '.', ['5', '6']), ('b', '2', ['2']), shifts=['5']),
+                         {'a': ['2', '2'], 'b': ['1'], 'shifts': ['5']})
+        self.assertEqual(normalized(('a', '.', ['5']), ('b', '.', ['5']), shifts=['5']),
+                         {'a': ['1'], 'b': ['2'], 'shifts': ['5']})
+
     def test_normalize_still_follows_a_renumbered_saveframe(self):
         """A reference which isn't blank follows the saveframe it names, when
         that is given a new number."""

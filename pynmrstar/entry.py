@@ -741,19 +741,56 @@ class Entry(object):
         # id() of a saveframe -> its original number, and the one it has been given
         local_ids: Dict[int, Tuple[Any, Any]] = {}
 
+        # Label tag -> the ID tag which goes with it, as worked out by id_tag_for()
+        id_tags: Dict[str, Optional[str]] = {}
+
         def id_tag_for(label: str, tags: Sequence[str]) -> Optional[str]:
             """ The one of the given tags which holds the ID of the saveframe the label tag names. A category
             describing several atoms has a label and an ID for each -- Entity_label_1 goes with Entity_ID_1, and not
-            with Entity_ID_2 -- so where there are several take the one whose name is most like the label's. """
+            with Entity_ID_2 -- so where there are several take the one whose name is most like the label's. That is
+            decided from all of the tags the category can have: if the label's own ID tag isn't one of those given,
+            the others are still not its ID. """
 
-            foreign_table = my_schema.schema[label]['Foreign Table']
-            matches = []
-            for candidate in tags:
-                candidate_schema = my_schema.schema.get(candidate)
-                if candidate_schema and candidate_schema['Foreign Table'] == foreign_table and \
-                        candidate_schema['Foreign Column'] == 'ID' and candidate_schema['entryIdFlg'] != 'Y':
-                    matches.append(candidate)
-            return max(matches, key=lambda _: _shared_decoration(label, _), default=None)
+            if label not in id_tags:
+                foreign_table = my_schema.schema[label]['Foreign Table']
+                prefix = label.rsplit('.', 1)[0] + '.'
+                matches = [candidate for candidate, candidate_schema in my_schema.schema.items()
+                           if candidate.startswith(prefix) and candidate_schema['Foreign Table'] == foreign_table and
+                           candidate_schema['Foreign Column'] == 'ID' and candidate_schema['entryIdFlg'] != 'Y']
+                id_tags[label] = max(matches, key=lambda _: _shared_decoration(label, _), default=None)
+            return id_tags[label] if id_tags[label] in tags else None
+
+        def holds_own_id(tag_schema: dict, frame: saveframe_mod.Saveframe) -> bool:
+            """ Whether a loop tag holds the number of the saveframe the loop is in. """
+
+            return tag_schema['lclSfIdFlg'] == 'Y' and tag_schema['entryIdFlg'] != 'Y' and \
+                tag_schema['BMRB data type'] == 'int' and \
+                f"_{tag_schema['Foreign Table']}".lower() == (frame.tag_prefix or '').lower()
+
+        # A saveframe with no ID may still have rows which say what it was. id() of a saveframe -> (the tag it is the
+        #  value of, the value). Only if they all agree, and no other saveframe has or had that number.
+        ids_from_rows: Dict[int, Tuple[str, Any]] = {}
+        claims: Dict[Tuple[str, str], int] = {}
+        for each_frame in self._frame_list:
+            frame_id = next(iter(each_frame.get_tag('ID')), None)
+            found = {}
+            if frame_id not in definitions.NULL_VALUES:
+                found[(f'{each_frame.tag_prefix}.id'.lower(), str(frame_id))] = None
+            else:
+                for each_loop in each_frame:
+                    for x, tag in enumerate(each_loop.tags):
+                        tag_schema = my_schema.schema.get(f'{each_loop.category}.{tag}'.lower())
+                        if tag_schema and holds_own_id(tag_schema, each_frame):
+                            parent = f"{tag_schema['Foreign Table']}.{tag_schema['Foreign Column']}"
+                            for row in each_loop.data:
+                                if row[x] not in definitions.NULL_VALUES:
+                                    found[(f'_{parent}'.lower(), str(row[x]))] = (parent, row[x])
+                if len(found) == 1:
+                    ids_from_rows[id(each_frame)] = next(iter(found.values()))
+            for claim in found:
+                claims[claim] = claims.get(claim, 0) + 1
+        ids_from_rows = {frame: (parent, value) for frame, (parent, value) in ids_from_rows.items()
+                         if claims[(f'_{parent}'.lower(), str(value))] == 1}
 
         # Reassign the ID tags first
         for each_category in categories:
@@ -792,6 +829,12 @@ class Entry(object):
 
                 # There may not be an ID tag, but the rows of its loops still have to say which saveframe they're in
                 local_ids.setdefault(id(each_frame), (None, id_counter))
+
+                # If they said which that was, references to that number are to this saveframe
+                if id(each_frame) in ids_from_rows:
+                    parent, value = ids_from_rows[id(each_frame)]
+                    new_number = local_ids[id(each_frame)][1]
+                    mapping[f'{parent}.{value}'] = str(new_number) if isinstance(value, str) else new_number
 
                 # Then in the loop
                 for loop in each_frame:
@@ -885,19 +928,24 @@ class Entry(object):
                         continue
 
                     # The ID of the saveframe this loop is in: rows without it are given it, and rows with the
-                    #  saveframe's original ID get its new one, even if another saveframe had the same ID.
+                    #  saveframe's original ID get its new one, even if another saveframe had the same ID. If the
+                    #  saveframe had no ID all of its rows get the new one, as the number they have could now be
+                    #  another saveframe's.
                     original_id = new_id = None
+                    had_no_id = False
                     #  (A saveframe with no category isn't numbered, so it has nothing to give them.)
                     if tag_schema['lclSfIdFlg'] == 'Y' and tag_schema['entryIdFlg'] != 'Y' and \
                             tag_schema['BMRB data type'] == 'int' and id(saveframe) in local_ids:
                         original_id, new_id = local_ids[id(saveframe)]
-                        if original_id in definitions.NULL_VALUES or \
-                                f"_{tag_schema['Foreign Table']}".lower() != (saveframe.tag_prefix or '').lower():
+                        if not holds_own_id(tag_schema, saveframe):
                             original_id = None
+                        elif original_id in definitions.NULL_VALUES:
+                            original_id = None
+                            had_no_id = True
 
                     if new_id is not None or (tag_schema['Foreign Table'] and tag_schema['Sf pointer'] != 'Y'):
                         for row in loop.data:
-                            if new_id is not None and row[x] in definitions.NULL_VALUES:
+                            if new_id is not None and (had_no_id or row[x] in definitions.NULL_VALUES):
                                 row[x] = str(new_id) if isinstance(row[x], str) else new_id
                                 continue
                             if original_id is not None and str(row[x]) == str(original_id):
