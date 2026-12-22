@@ -4,7 +4,8 @@ import logging
 import re
 import warnings
 from pathlib import Path
-from typing import TextIO, BinaryIO, Union, List, Optional, Dict, Any, Tuple, Sequence, Literal, overload
+from typing import TextIO, BinaryIO, Union, List, Optional, Dict, Any, Tuple, Sequence, Literal, Callable, Iterator, \
+    overload
 
 from pynmrstar import definitions, utils, loop as loop_mod, saveframe as saveframe_mod, parser
 from pynmrstar._internal import _json_serialize, _interpret_file_text, _get_entry_from_database, write_to_file
@@ -697,6 +698,26 @@ class Entry(object):
                 #  always come after loops in the schema
                 return len(ordering) + abs(int(hashlib.sha1(str(_.category).encode()).hexdigest(), 16))
 
+        def sort_by_ordinal(loop: 'loop_mod.Loop') -> None:
+            """ Sorts the rows of a loop by its Ordinal tag, if it has one. A row without an ordinal stays after
+            the row it follows. If any ordinal isn't a number, the rows are left in the order they are in, rather
+            than sorting them as text (as Loop.sort_rows() would) and so putting 10 before 2."""
+
+            position = loop.tag_index('Ordinal')
+            if position is None:
+                return
+            ordinals = []
+            ordinal = float('-infinity')
+            for row in loop.data:
+                if row[position] not in definitions.NULL_VALUES:
+                    try:
+                        ordinal = float(row[position])
+                    except (ValueError, TypeError):
+                        return
+                ordinals.append(ordinal)
+            order = sorted(range(len(ordinals)), key=ordinals.__getitem__)
+            loop.data = [loop.data[_] for _ in order]
+
         # Go through all the saveframes
         for each_frame in self._frame_list:
             each_frame.sort_tags(schema=my_schema)
@@ -705,10 +726,7 @@ class Entry(object):
                 each_loop.sort_tags(schema=my_schema)
 
                 # See if we can sort the rows (in addition to tags)
-                try:
-                    each_loop.sort_rows("Ordinal")
-                except ValueError:
-                    pass
+                sort_by_ordinal(each_loop)
             each_frame.loops.sort(key=loop_key)
         self._frame_list.sort(key=sf_key)
 
@@ -719,6 +737,23 @@ class Entry(object):
 
         # tag_prefix -> tag -> original value -> mapped value
         mapping: dict = {}
+
+        # id() of a saveframe -> its original number, and the one it has been given
+        local_ids: Dict[int, Tuple[Any, Any]] = {}
+
+        def id_tag_for(label: str, tags: Sequence[str]) -> Optional[str]:
+            """ The one of the given tags which holds the ID of the saveframe the label tag names. A category
+            describing several atoms has a label and an ID for each -- Entity_label_1 goes with Entity_ID_1, and not
+            with Entity_ID_2 -- so where there are several take the one whose name is most like the label's. """
+
+            foreign_table = my_schema.schema[label]['Foreign Table']
+            matches = []
+            for candidate in tags:
+                candidate_schema = my_schema.schema.get(candidate)
+                if candidate_schema and candidate_schema['Foreign Table'] == foreign_table and \
+                        candidate_schema['Foreign Column'] == 'ID' and candidate_schema['entryIdFlg'] != 'Y':
+                    matches.append(candidate)
+            return max(matches, key=lambda _: _shared_decoration(label, _), default=None)
 
         # Reassign the ID tags first
         for each_category in categories:
@@ -742,17 +777,21 @@ class Entry(object):
                         # Must be an integer to avoid renumbering the chem_comp ID, for example
                         elif tag_schema['BMRB data type'] == "int":
                             prev_tag = tag[1]
-                            if isinstance(tag[1], str):
-                                tag[1] = str(id_counter)
-                                mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{prev_tag}'] = str(id_counter)
-                            else:
-                                tag[1] = id_counter
-                                mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{prev_tag}'] = id_counter
+                            local_ids.setdefault(id(each_frame), (prev_tag, id_counter))
+                            tag[1] = str(id_counter) if isinstance(prev_tag, str) else id_counter
+                            # A saveframe which had no ID cannot have been referred to by it, and a blank
+                            # reference is not a reference to it: mapping '.' would point every blank reference
+                            # at the last saveframe numbered.
+                            if prev_tag not in definitions.NULL_VALUES:
+                                mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{prev_tag}'] = tag[1]
                         # We need to still store all the other tag values too
                         else:
                             mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{tag[1]}'] = tag[1]
                     else:
                         mapping[f'{each_frame.tag_prefix[1:]}.{tag[0]}.{tag[1]}'] = tag[1]
+
+                # There may not be an ID tag, but the rows of its loops still have to say which saveframe they're in
+                local_ids.setdefault(id(each_frame), (None, id_counter))
 
                 # Then in the loop
                 for loop in each_frame:
@@ -772,17 +811,17 @@ class Entry(object):
                                 # If it's an Entry_ID tag, set it that way
                                 if tag_schema['entryIdFlg'] == 'Y':
                                     row[x] = self._entry_id
-                                # Must be an integer to avoid renumbering the chem_comp ID, for example
+                                # Integers are numbered below, along with the references to them. If that was done
+                                #  here the new number would be taken for an original one, and mapped again.
                                 elif tag_schema['BMRB data type'] == "int":
-                                    if row[x] in definitions.NULL_VALUES:
-                                        if isinstance(row[x], str):
-                                            row[x] = str(id_counter)
-                                        else:
-                                            row[x] = id_counter
+                                    pass
                                 # Handle chem_comp and it's ilk
                                 else:
                                     parent_id_tag = f"{tag_schema['Foreign Table']}.{tag_schema['Foreign Column']}"
-                                    parent_id_value = each_frame.get_tag(parent_id_tag)[0]
+                                    parent_id_value = next(iter(each_frame.get_tag(parent_id_tag)), None)
+                                    # A saveframe with no ID says nothing about what its rows' should be
+                                    if parent_id_value in definitions.NULL_VALUES:
+                                        continue
                                     if isinstance(row[x], str):
                                         row[x] = str(parent_id_value)
                                     else:
@@ -791,6 +830,8 @@ class Entry(object):
 
         # Now fix any other references
         for saveframe in self:
+            # Position of an ID tag -> the ID of the saveframe the label beside it names
+            labelled: Dict[int, Any] = {}
             for tag in saveframe.tags:
                 tag_schema = my_schema.schema.get(f"{saveframe.tag_prefix}.{tag[0]}".lower())
                 if not tag_schema:
@@ -822,22 +863,19 @@ class Entry(object):
                 elif tag_schema['Foreign Table'] and tag_schema['Foreign Column'] == 'Sf_framecode':
                     if tag[1] in definitions.NULL_VALUES:
                         continue
-                    for candidate in saveframe.tags:
-                        candidate_schema = my_schema.schema.get(
-                            f"{saveframe.tag_prefix}.{candidate[0]}".lower())
-                        if not candidate_schema:
-                            continue
-                        if candidate_schema['Foreign Table'] == tag_schema['Foreign Table'] and \
-                                candidate_schema['Foreign Column'] == 'ID' and \
-                                candidate_schema['entryIdFlg'] != 'Y':
-                            try:
-                                target_id = self.get_saveframe_by_name(str(tag[1])[1:]).get_tag('ID')[0]
-                            except (KeyError, IndexError):
-                                logger.warning(f'Missing frame {tag[1]} pointed to by {saveframe.tag_prefix}.{tag[0]}')
-                            else:
-                                if target_id not in definitions.NULL_VALUES:
-                                    candidate[1] = target_id
-                            break
+                    names = [f'{saveframe.tag_prefix}.{_[0]}'.lower() for _ in saveframe.tags]
+                    id_tag = id_tag_for(f'{saveframe.tag_prefix}.{tag[0]}'.lower(), names)
+                    if id_tag is not None:
+                        try:
+                            target_id = self.get_saveframe_by_name(str(tag[1])[1:]).get_tag('ID')[0]
+                        except (KeyError, IndexError):
+                            logger.warning(f'Missing frame {tag[1]} pointed to by {saveframe.tag_prefix}.{tag[0]}')
+                        else:
+                            if target_id not in definitions.NULL_VALUES:
+                                labelled[names.index(id_tag)] = target_id
+            # Set once every tag has been read, or a new ID could be taken for an original one and mapped again
+            for position, target_id in labelled.items():
+                saveframe.tags[position][1] = target_id
 
             # Now apply the remapping to loops...
             for loop in saveframe:
@@ -845,8 +883,29 @@ class Entry(object):
                     tag_schema = my_schema.schema.get(f"{loop.category}.{tag}".lower())
                     if not tag_schema:
                         continue
-                    if tag_schema['Foreign Table'] and tag_schema['Sf pointer'] != 'Y':
+
+                    # The ID of the saveframe this loop is in: rows without it are given it, and rows with the
+                    #  saveframe's original ID get its new one, even if another saveframe had the same ID.
+                    original_id = new_id = None
+                    #  (A saveframe with no category isn't numbered, so it has nothing to give them.)
+                    if tag_schema['lclSfIdFlg'] == 'Y' and tag_schema['entryIdFlg'] != 'Y' and \
+                            tag_schema['BMRB data type'] == 'int' and id(saveframe) in local_ids:
+                        original_id, new_id = local_ids[id(saveframe)]
+                        if original_id in definitions.NULL_VALUES or \
+                                f"_{tag_schema['Foreign Table']}".lower() != (saveframe.tag_prefix or '').lower():
+                            original_id = None
+
+                    if new_id is not None or (tag_schema['Foreign Table'] and tag_schema['Sf pointer'] != 'Y'):
                         for row in loop.data:
+                            if new_id is not None and row[x] in definitions.NULL_VALUES:
+                                row[x] = str(new_id) if isinstance(row[x], str) else new_id
+                                continue
+                            if original_id is not None and str(row[x]) == str(original_id):
+                                row[x] = str(new_id) if isinstance(original_id, str) else new_id
+                                continue
+                            if not tag_schema['Foreign Table']:
+                                continue
+
                             if row[x] in definitions.NULL_VALUES:
                                 if tag_schema['Nullable']:
                                     continue
@@ -867,42 +926,41 @@ class Entry(object):
                                                f"{tag_schema['Foreign Table']}.{tag_schema['Foreign Column']} "
                                                f"with the tag value.")
 
-                    # If there is both a label tag and an ID tag, do the reassignment
+                # If there is both a label tag and an ID tag, do the reassignment. This is after all of the remapping,
+                #  or a new ID could be taken for an original one and mapped again.
+                loop_tags = [f'{loop.category}.{_}'.lower() for _ in loop.tags]
+                for x, tag in enumerate(loop.tags):
+                    tag_schema = my_schema.schema.get(loop_tags[x])
+                    if not tag_schema:
+                        continue
 
                     # We found a framecode reference
                     if tag_schema['Foreign Table'] and tag_schema['Foreign Column'] == 'Sf_framecode':
 
                         # Check if there is a tag pointing to the 'ID' tag
-                        for conditional_tag in loop.tags:
-                            conditional_tag_schema = my_schema.schema.get(f"{loop.category}.{conditional_tag}".lower())
-                            if not conditional_tag_schema:
-                                continue
-                            if conditional_tag_schema['Foreign Table'] == tag_schema['Foreign Table'] and \
-                                    conditional_tag_schema['Foreign Column'] == 'ID' and \
-                                    conditional_tag_schema['entryIdFlg'] != 'Y':
-                                # We found the matching tag
-                                tag_pos = loop.tag_index(conditional_tag)
+                        id_tag = id_tag_for(loop_tags[x], loop_tags)
+                        if id_tag is None:
+                            continue
+                        tag_pos = loop_tags.index(id_tag)
 
-                                for row in loop.data:
-                                    # Check if the tag is null
-                                    if row[x] in definitions.NULL_VALUES:
-                                        if tag_schema['Nullable']:
-                                            continue
-                                        else:
-                                            logger.warning(f"A foreign saveframe reference tag that is not nullable was"
-                                                           f" set to a null value. Tag: {loop.category}.{tag} "
-                                                           f"Foreign saveframe: {tag_schema['Foreign Table']}"
-                                                           f".{tag_schema['Foreign Column']}")
-                                            continue
-                                    try:
-                                        target_id = self.get_saveframe_by_name(row[x][1:]).get_tag('ID')[0]
-                                    except (KeyError, IndexError):
-                                        logger.warning(f"Missing frame {row[x]} pointed to by {loop.category}.{tag}")
-                                    else:
-                                        # As for the free tags above: no ID on
-                                        # the target keeps the one already here.
-                                        if target_id not in definitions.NULL_VALUES:
-                                            row[tag_pos] = target_id
+                        for row in loop.data:
+                            # Check if the tag is null
+                            if row[x] in definitions.NULL_VALUES:
+                                if not tag_schema['Nullable']:
+                                    logger.warning(f"A foreign saveframe reference tag that is not nullable was"
+                                                   f" set to a null value. Tag: {loop.category}.{tag} "
+                                                   f"Foreign saveframe: {tag_schema['Foreign Table']}"
+                                                   f".{tag_schema['Foreign Column']}")
+                                continue
+                            try:
+                                target_id = self.get_saveframe_by_name(row[x][1:]).get_tag('ID')[0]
+                            except (KeyError, IndexError):
+                                logger.warning(f"Missing frame {row[x]} pointed to by {loop.category}.{tag}")
+                            else:
+                                # As for the free tags above: no ID on
+                                # the target keeps the one already here.
+                                if target_id not in definitions.NULL_VALUES:
+                                    row[tag_pos] = target_id
 
         # Renumber every loop's row-index column, and rewrite the references
         # to the numbers that change. See _renumber_row_indexes().
@@ -927,43 +985,61 @@ class Entry(object):
         ``(ID, Entry_ID, Entity_ID)`` for ``_Entity_comp_index``,
         ``(ID, Entry_ID, Experiment_list_ID)`` for ``_Experiment``. ``Entry_ID``
         is one value for the whole entry and discriminates nothing, so what is
-        left is the saveframe's own ID -- which the referring loop may or may
+        left is the saveframe's own ID -- which the referring side may or may
         not carry. Of the 463 references to a loop row index in the dictionary,
         211 carry it; the other 252 rely on there being one assembly, one
         experiment list, one of whatever it is.
 
-        So the rule is decided per entry rather than per dictionary:
+        So the rule is decided per reference, from the numbers as they were
+        before any changed:
 
-        * **one loop of that category in this entry** -- its row numbers are
-          unique entry-wide, so no discriminator is needed and the references
-          are rewritten from the row number alone. This is the common case;
-        * **several, and the referring side carries the discriminator** -- key
-          the map on the composite value;
-        * **several, and it does not** -- the reference is genuinely ambiguous,
-          so the column is left exactly as it is. Corrupting it would be worse
-          than leaving the numbering untidy.
+        * **the reference carries the discriminator** -- it is to the row with
+          that number and that discriminator;
+        * **it does not, but there is one loop of that category in this entry**
+          -- its row numbers are unique entry-wide, so the number is enough.
+          This is the common case;
+        * **it does not, and there are several** -- the reference is genuinely
+          ambiguous, so no row of that category has its number changed.
+          Corrupting the reference would be worse than leaving the numbering
+          untidy.
 
-        A column that already contains duplicates is also left alone when
-        anything refers to it: old → new is not a function there, so there is no
-        correct way to follow it. ``validate_full``'s ``check_row_indexes`` is
-        what reports that.
+        A column that already contains duplicates is also left alone when its
+        category can be referred to: old → new is not a function there, so there
+        is no correct way to follow it. ``validate_full``'s
+        ``check_row_indexes`` is what reports that.
+
+        A reference to a row which is not there cannot be followed either. If a
+        row would be given the number it has, the reference would become one to
+        that row, so again no number in that loop is changed.
 
         A null reference stays null. A row that had no number gets one, but
         nothing could have been pointing at it, so no reference follows it --
         which is also why several null indexes do not count as duplicates.
+
+        One row index is itself a reference to another:
+        ``_Assembly_segment_description.Assembly_segment_ID``. It says which
+        segment a row describes, so it is only ever changed to follow that.
         """
 
-        # Which tags refer to which, and the primary key of each loop category
-        # minus Entry_ID.
+        null_values = definitions.NULL_VALUES
+
+        # Which tags refer to which, the primary key of each loop category
+        # minus Entry_ID, and the tags of each category.
         children_of: Dict[str, List[str]] = {}
         for child, parent in schema.parent_tags.items():
             children_of.setdefault(parent.lower(), []).append(child)
 
         key_columns: Dict[str, List[str]] = {}
+        tags_of: Dict[str, List[str]] = {}
+        row_indexes = set()
         for tag, data in schema.schema.items():
+            category = tag.rsplit('.', 1)[0]
+            tags_of.setdefault(category, []).append(tag)
             if (data.get('Table Primary Key') or '').strip().upper().startswith('Y') \
                     and not tag.endswith('.entry_id'):
-                key_columns.setdefault(tag.rsplit('.', 1)[0], []).append(tag)
+                key_columns.setdefault(category, []).append(tag)
+            if (data.get('Row Index Key') or '').strip() == 'Y':
+                row_indexes.add(tag)
 
         def points_at(tag: str) -> Optional[str]:
             """The tag this one draws its values from, as a lowercase name."""
@@ -975,114 +1051,158 @@ class Entry(object):
             column = (data.get('Foreign Column') or '').strip()
             return f'_{table}.{column}'.lower() if table and column else None
 
-        # One loop of a category means its row numbers are unique entry-wide.
-        loop_count: Dict[str, int] = {}
+        def counterparts(child: str, wanted: List[Optional[str]]) -> Optional[List[str]]:
+            """The tags on the referring side that mean the same as the parent's
+            discriminators: the ones drawing from the same tag. A category
+            describing several atoms has one such column per atom -- Entity_ID_1
+            and Entity_ID_2 beside Comp_index_ID_1 and Comp_index_ID_2 -- and
+            pairing a reference with another atom's discriminator would rewrite
+            it from the wrong residue's renumbering. So pair it with the column
+            that shares its name's decoration, or with none if that does not
+            settle it."""
+
+            found: List[str] = []
+            for target in wanted:
+                match = [_ for _ in tags_of[child.rsplit('.', 1)[0]] if target and points_at(_) == target]
+                if len(match) > 1:
+                    scores = sorted(((_shared_decoration(child, _), _) for _ in match), reverse=True)
+                    match = [scores[0][1]] if scores[0][0] > scores[1][0] else []
+                if not match:
+                    return None
+                found.append(match[0])
+            return found
+
+        loops_of: Dict[str, List['loop_mod.Loop']] = {}
         for saveframe in self._frame_list:
             for loop in saveframe.loops:
-                key = (loop.category or '').lower()
-                loop_count[key] = loop_count.get(key, 0) + 1
+                loops_of.setdefault((loop.category or '').lower(), []).append(loop)
 
-        # index tag -> (discriminator tags, {(discriminator values, old): new})
-        remaps: Dict[str, Tuple[List[str], Dict[tuple, Any]]] = {}
+        # The loops to renumber, and what to set each reference to afterwards:
+        # (list the reference is in, its position there, the row, the position
+        # of the row's index).
+        to_renumber: List[Tuple['loop_mod.Loop', str]] = []
+        to_follow: List[Tuple[list, int, list, int]] = []
 
-        for saveframe in self._frame_list:
-            for loop in saveframe.loops:
+        for category, loops in loops_of.items():
+            referred_to: Dict[str, List[Tuple['loop_mod.Loop', str]]] = {}
+            for loop in loops:
                 index_tag = _row_index_tag(loop, schema)
                 if index_tag is None or not loop.data:
                     continue
-                category = (loop.category or '').lower()
                 full_index = f'{category}.{index_tag}'.lower()
-                position = loop.tags.index(index_tag)
-
-                if full_index not in children_of:
+                if points_at(full_index) in row_indexes:
+                    continue
+                if full_index in children_of:
+                    referred_to.setdefault(full_index, []).append((loop, index_tag))
+                else:
                     # Nothing points at it, so there is nothing to keep in step.
-                    loop.renumber_rows(index_tag)
-                    continue
+                    to_renumber.append((loop, index_tag))
 
+            for full_index, indexed_loops in referred_to.items():
                 discriminators = [_ for _ in key_columns.get(category, []) if _ != full_index]
-                columns = [loop.tag_index(_) for _ in discriminators]
-                if any(_ is None for _ in columns):
-                    if loop_count.get(category) != 1:
+                wanted = [points_at(_) for _ in discriminators]
+                # An empty loop has no rows for a reference to be to
+                only_loop = sum(1 for _ in loops if _.data) == 1
+
+                # The rows by (discriminators, number), and by number alone, for the loops which can be
+                #  renumbered. The other loops' rows keep their numbers, so references to them do too.
+                by_key: Dict[Tuple[tuple, str], Tuple[list, int]] = {}
+                by_number: Dict[str, Tuple[list, int]] = {}
+                # Each loop, its row index, its rows' discriminators (None if they do not all have them), and
+                #  whether any number it has would change
+                candidates: List[Tuple['loop_mod.Loop', str, Optional[set], bool]] = []
+                for loop, index_tag in indexed_loops:
+                    position = loop.tags.index(index_tag)
+                    columns = [loop.tag_index(_) for _ in discriminators]
+                    keys: Optional[set] = None
+                    if None not in columns and not any(row[_] in null_values for row in loop.data for _ in columns):
+                        keys = {tuple(str(row[_]) for _ in columns) for row in loop.data}
+
+                    numbered = [row for row in loop.data if row[position] not in null_values]
+                    if len({str(row[position]) for row in numbered}) != len(numbered):
                         continue
-                    discriminators, columns = [], []
 
-                before = [row[position] for row in loop.data]
-                keys = [tuple(str(row[_]) for _ in columns) for row in loop.data]
-                # Several blank indexes are not duplicates: nothing can refer
-                # to a blank, so numbering them leaves no reference to follow.
-                numbered = [(key, str(old)) for key, old in zip(keys, before)
-                            if old not in definitions.NULL_VALUES]
-                if len(set(numbered)) != len(numbered):
-                    continue
+                    changes = any(row[position] not in null_values and str(row[position]) != str(number)
+                                  for number, row in enumerate(loop.data, 1))
+                    candidates.append((loop, index_tag, keys, changes))
+                    for row in numbered:
+                        if keys is not None:
+                            by_key[(tuple(str(row[_]) for _ in columns), str(row[position]))] = (row, position)
+                        if only_loop:
+                            by_number[str(row[position])] = (row, position)
 
-                loop.renumber_rows(index_tag)
+                # The references which are not to any of those rows, as (discriminators, number)
+                unmatched = set()
+                ambiguous = False
+                # If every number is already right, the references are too
+                if any(changes for _, _, _, changes in candidates):
+                    for holder, at, key in self._references_to(children_of[full_index], counterparts, wanted, loops_of,
+                                                               schema):
+                        number = str(holder[at])
+                        if only_loop and candidates[0][2] is None:
+                            key = None
+                        target = by_number.get(number) if key is None else by_key.get((key, number))
+                        if target is not None:
+                            to_follow.append((holder, at, *target))
+                        elif key is None and not only_loop:
+                            ambiguous = True
+                        else:
+                            unmatched.add((key, number))
 
-                _, table = remaps.setdefault(full_index, (discriminators, {}))
-                for key, old, row in zip(keys, before, loop.data):
-                    # A row that had no number cannot have been referred to,
-                    # and a blank reference is not a reference to it: mapping
-                    # '.' would point every blank reference at this row.
-                    if old in definitions.NULL_VALUES:
-                        continue
-                    table[(key, str(old))] = row[position]
+                for loop, index_tag, keys, changes in candidates:
+                    if changes:
+                        new_numbers = {str(_) for _ in range(1, len(loop.data) + 1)}
+                        if ambiguous or (keys is None and not only_loop and unmatched) or \
+                                any(number in new_numbers and (key is None or keys is None or key in keys)
+                                    for key, number in unmatched):
+                            continue
+                    to_renumber.append((loop, index_tag))
 
-        for parent_index, (discriminators, table) in remaps.items():
-            wanted = [points_at(_) for _ in discriminators]
-            if any(_ is None for _ in wanted):
+        for loop, index_tag in to_renumber:
+            loop.renumber_rows(index_tag)
+        for holder, at, row, position in to_follow:
+            holder[at] = row[position]
+
+    def _references_to(self, children: List[str], counterparts: Callable, wanted: List[Optional[str]],
+                       loops_of: Dict[str, List['loop_mod.Loop']],
+                       schema: Schema) -> Iterator[Tuple[list, int, Optional[tuple]]]:
+        """Every reference in the entry held in one of the given tags which is
+        not null, as (list it is in, position in the list, discriminators). The
+        discriminators are None if the reference does not carry them. See
+        :meth:`_renumber_row_indexes`, which this is part of."""
+
+        null_values = definitions.NULL_VALUES
+        frames_of: Dict[str, List['saveframe_mod.Saveframe']] = {}
+        for saveframe in self._frame_list:
+            frames_of.setdefault((saveframe.tag_prefix or '').lower(), []).append(saveframe)
+
+        for child in children:
+            category = child.rsplit('.', 1)[0]
+            if category not in loops_of and category not in frames_of:
                 continue
+            key_tags = counterparts(child, wanted)
+            child_name = schema.schema[child]['Tag']
 
-            for child in children_of[parent_index]:
-                child_category = child.rsplit('.', 1)[0]
-                # The columns on the referring side that mean the same as the
-                # parent's discriminators: the ones drawing from the same tag.
-                # A category describing several atoms has one such column per
-                # atom -- Entity_ID_1 and Entity_ID_2 beside Comp_index_ID_1 and
-                # Comp_index_ID_2 -- and pairing a reference with another atom's
-                # discriminator would rewrite it from the wrong residue's
-                # renumbering. So pair it with the column that shares its name's
-                # decoration, and leave it alone if that does not settle it.
-                counterparts: List[str] = []
-                for target in wanted:
-                    match = [_ for _ in schema.schema
-                             if _.rsplit('.', 1)[0] == child_category and points_at(_) == target]
-                    if len(match) > 1:
-                        scores = sorted(((_shared_decoration(child, _), _) for _ in match), reverse=True)
-                        match = [scores[0][1]] if scores[0][0] > scores[1][0] else []
-                    if not match:
-                        break
-                    counterparts.append(match[0])
-                if len(counterparts) != len(wanted):
+            for loop in loops_of.get(category, []):
+                position = loop.tag_index(child_name)
+                if position is None:
                     continue
+                columns = [None] if key_tags is None else [loop.tag_index(schema.schema[_]['Tag']) for _ in key_tags]
+                for row in loop.data:
+                    if row[position] in null_values:
+                        continue
+                    if None in columns or any(row[_] in null_values for _ in columns):
+                        yield row, position, None
+                    else:
+                        yield row, position, tuple(str(row[_]) for _ in columns)
 
-                child_name = schema.schema[child]['Tag']
-                names = [schema.schema[_]['Tag'] for _ in counterparts]
-                for saveframe in self._frame_list:
-                    for loop in saveframe.loops:
-                        # tag_index() ignores the category of the name it is
-                        # given, so without this every loop with a column of the
-                        # same name would be rewritten as though it were this one.
-                        if (loop.category or '').lower() != child_category:
-                            continue
-                        position = loop.tag_index(child_name)
-                        if position is None:
-                            continue
-                        columns = [loop.tag_index(_) for _ in names]
-                        if any(_ is None for _ in columns):
-                            continue
-                        for row in loop.data:
-                            replacement = table.get(
-                                (tuple(str(row[_]) for _ in columns), str(row[position])))
-                            if replacement is not None:
-                                row[position] = replacement
-                    if not counterparts:
-                        # A free tag can only be matched when there is nothing
-                        # to match on beyond the number itself.
-                        for tag in saveframe.tags:
-                            if f'{saveframe.tag_prefix}.{tag[0]}'.lower() != child:
-                                continue
-                            replacement = table.get(((), str(tag[1])))
-                            if replacement is not None:
-                                tag[1] = replacement
+            for saveframe in frames_of.get(category, []):
+                values = {f'{category}.{tag[0]}'.lower(): tag for tag in saveframe.tags}
+                tag = values.get(child)
+                if tag is None or tag[1] in null_values:
+                    continue
+                key = [None] if key_tags is None else [values.get(_, [None, None])[1] for _ in key_tags]
+                yield tag, 1, None if any(_ in null_values for _ in key) else tuple(str(_) for _ in key)
 
     def _framecode_values(self, schema: Schema):
         """Every saveframe-pointer value in the entry, as (container, setter) pairs.
@@ -1108,8 +1228,12 @@ class Entry(object):
                             lambda value, _row=row, _at=position: _row.__setitem__(_at, value)
 
     def _fix_framecodes(self, schema: Optional[Schema] = None) -> None:
-        """Repair saveframe labels and the references to them. Two repairs:
+        """Repair saveframe labels and the references to them. Three repairs:
 
+        * a saveframe whose name has whitespace in it is renamed, with each run
+          of whitespace becoming a single underscore, and the references to it
+          follow. Only the constructors accept such a name, and it cannot be
+          written. If the new name is taken, a number is added to it;
         * every ``Sf_framecode`` tag is set to the name of the saveframe holding
           it, since the name is what a reference resolves against;
         * in every saveframe-pointer value, runs of whitespace become a single
@@ -1126,6 +1250,21 @@ class Entry(object):
 
         my_schema: Schema = utils.get_schema(schema)
 
+        # Original name -> new name, for the saveframes which have to be renamed
+        renamed: Dict[str, str] = {}
+        names = {saveframe.name for saveframe in self._frame_list}
+        for saveframe in self._frame_list:
+            if not isinstance(saveframe.name, str) or not re.search(r'\s', saveframe.name):
+                continue
+            base_name = new_name = re.sub(r'\s+', '_', saveframe.name)
+            suffix = 2
+            while new_name in names:
+                new_name = f'{base_name}_{suffix}'
+                suffix += 1
+            names.add(new_name)
+            renamed[saveframe.name] = new_name
+            saveframe.name = new_name
+
         for saveframe in self._frame_list:
             for tag in saveframe.tags:
                 if tag[0].lower() == 'sf_framecode':
@@ -1136,7 +1275,8 @@ class Entry(object):
                 continue
             if value in definitions.NULL_VALUES or value.strip() in ('.', '?'):
                 continue
-            collapsed = re.sub(r'\s+', '_', value)
+            marker, name = ('$', value[1:]) if value.startswith('$') else ('', value)
+            collapsed = marker + renamed.get(name, re.sub(r'\s+', '_', name))
             if collapsed != value:
                 assign(collapsed)
 

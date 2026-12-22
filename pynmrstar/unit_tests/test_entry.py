@@ -295,6 +295,45 @@ class TestEntry(unittest.TestCase):
         entry._fix_framecodes()
         self.assertEqual(shifts.get_tag('Sample_condition_list_label')[0], '$a_b_c')
 
+    def test_normalize_renames_saveframes_with_whitespace_in_the_name(self):
+        """from_scratch() and from_template() accept a name with whitespace,
+        which can't be written. The saveframe is renamed along with the
+        references to it, so that they still match."""
+
+        entry = Entry.from_scratch('15000')
+        for name in ('Lab NEO', 'Lab_NEO', 'Lab  NEO', 'plain'):
+            frame = Saveframe.from_scratch(name, 'NMR_spectrometer')
+            frame.add_tags([['Sf_category', 'NMR_spectrometer'], ['Sf_framecode', name], ['ID', '.'],
+                            ['Name', name]])
+            entry.add_saveframe(frame)
+        experiments = Saveframe.from_scratch('experiment_list', 'Experiment_list')
+        experiments.add_tags([['Sf_category', 'experiment_list'], ['Sf_framecode', 'experiment_list'], ['ID', '.']])
+        loop = Loop.from_scratch('_Experiment')
+        loop.add_tag(['ID', 'NMR_spectrometer_ID', 'NMR_spectrometer_label'])
+        loop.add_data([['1', '.', '$Lab NEO'], ['2', '.', '$Lab_NEO'], ['3', '.', '$Lab  NEO'], ['4', '.', '$plain'],
+                       ['5', '.', 'Lab NEO']])
+        experiments.add_loop(loop)
+        entry.add_saveframe(experiments)
+
+        entry.normalize()
+
+        # Each reference is still to the spectrometer it was to before, and a name in use isn't taken
+        by_name = {_.name: _ for _ in entry.get_saveframes_by_category('NMR_spectrometer')}
+        self.assertEqual({name: _.get_tag('Name')[0] for name, _ in by_name.items()},
+                         {'Lab_NEO_2': 'Lab NEO', 'Lab_NEO': 'Lab_NEO', 'Lab_NEO_3': 'Lab  NEO', 'plain': 'plain'})
+        self.assertEqual(loop.get_tag('NMR_spectrometer_label'),
+                         ['$Lab_NEO_2', '$Lab_NEO', '$Lab_NEO_3', '$plain', '$Lab_NEO_2'])
+        self.assertEqual(loop.get_tag('NMR_spectrometer_ID'),
+                         [by_name[_[1:]].get_tag('ID')[0] for _ in loop.get_tag('NMR_spectrometer_label')])
+        for name, frame in by_name.items():
+            self.assertEqual(frame.get_tag('Sf_framecode'), [name])
+
+        # It can be written and read back, and normalizing again changes nothing
+        written = str(entry)
+        self.assertEqual(Entry.from_string(written).compare(entry), [])
+        entry.normalize()
+        self.assertEqual(str(entry), written)
+
     def test_fix_framecodes_leaves_nulls_alone(self):
         """The original's query excludes NULL, '.' and '?' explicitly: a missing
         reference is not a misspelt one."""
@@ -388,14 +427,18 @@ class TestEntry(unittest.TestCase):
         shifts = entry['assigned_chem_shift_list_1']['_Atom_chem_shift']
         at_shift = shifts.tags.index('Comp_index_ID')
 
-        # Multiply every residue number by ten, on both sides, so the numbering
-        # is consistent but wrong.
-        for row in index.data:
-            row[at_index] = str(int(row[at_index]) * 10)
-        for row in shifts.data:
-            row[at_shift] = str(int(row[at_shift]) * 10)
+        sequence = entity['_Entity_poly_seq']
+        at_sequence = sequence.tags.index('Comp_index_ID')
+        expected = [_.get_tag('Comp_index_ID') for _ in (shifts, sequence)]
+
+        # Multiply every residue number by ten, everywhere it is used, so the
+        # numbering is consistent but wrong.
+        for loop, position in ((index, at_index), (shifts, at_shift), (sequence, at_sequence)):
+            for row in loop.data:
+                row[position] = str(int(row[position]) * 10)
 
         entry.normalize()
+        self.assertEqual([_.get_tag('Comp_index_ID') for _ in (shifts, sequence)], expected)
         self.assertEqual([_[at_index] for _ in index.data],
                          [str(_) for _ in range(1, len(index.data) + 1)])
         self.assertTrue({str(_[at_shift]) for _ in shifts.data}
@@ -475,6 +518,137 @@ class TestEntry(unittest.TestCase):
         self.assertEqual(loop.get_tag(['Entity_ID_1', 'Comp_index_ID_1', 'Entity_ID_2', 'Comp_index_ID_2']),
                          [['2', '1', '1', '3']])
 
+    @staticmethod
+    def _experiments_entry(*lists, references=(), list_id=True, peak_list=None):
+        """An entry with an experiment list for each argument, holding experiments with those numbers. Experiments are
+        named for the list and number they start with, and so are the references to them."""
+
+        entry = Entry.from_scratch('1')
+
+        def frame(category, prefix, number, *tags):
+            new = Saveframe.from_scratch(f'{category}_{number}', prefix)
+            new.add_tags([['Sf_category', category], ['Sf_framecode', new.name], ['ID', str(number)],
+                          ['Entry_ID', '1'], *tags])
+            entry.add_saveframe(new)
+            return new
+
+        for position, numbers in enumerate(lists, 1):
+            loop = Loop.from_scratch('_Experiment')
+            loop.add_tag(['ID', 'Name', 'Entry_ID'] + ['Experiment_list_ID'] * list_id)
+            if numbers:
+                loop.add_data([[_, f'{position}-{_}', '1'] + [str(position)] * list_id for _ in numbers])
+            frame('experiment_list', 'Experiment_list', position).add_loop(loop)
+
+        loop = Loop.from_scratch('_Chem_shift_experiment')
+        loop.add_tag(['Experiment_ID', 'Experiment_name', 'Entry_ID', 'Assigned_chem_shift_list_ID'])
+        loop.add_data([[number, name, '1', '1'] for number, name in references])
+        frame('assigned_chemical_shifts', 'Assigned_chem_shift_list', 1).add_loop(loop)
+        if peak_list:
+            frame('spectral_peak_list', 'Spectral_peak_list', 1, ['Experiment_ID', peak_list])
+        entry.normalize()
+        return ([_.get_tag(['ID', 'Name']) for _ in entry.get_loops_by_category('_Experiment')],
+                loop.get_tag(['Experiment_ID', 'Experiment_name']),
+                entry['spectral_peak_list_1']['Experiment_ID'][0] if peak_list else None)
+
+    def test_normalize_updates_references_without_the_key_of_a_row_index(self):
+        """Most references to an experiment give only its number, and not the
+        experiment list it is in. With one list that is enough, so they have
+        to follow when the experiments are renumbered -- whether or not the
+        experiments say which list they are in. 2 -> 1 and 3 -> 2 overlap, so
+        a reference which is left behind is to the wrong experiment."""
+
+        for list_id in (True, False):
+            with self.subTest(list_id=list_id):
+                experiments, references, peak_list = self._experiments_entry(
+                    ['2', '3', '.', '7'], list_id=list_id, peak_list='3',
+                    references=[('3', '1-3'), ('2', '1-2'), ('.', 'none'), ('7', '1-7'), ('9', 'missing')])
+                self.assertEqual(experiments, [[['1', '1-2'], ['2', '1-3'], ['3', '1-.'], ['4', '1-7']]])
+                self.assertEqual(references, [['2', '1-3'], ['1', '1-2'], ['.', 'none'], ['4', '1-7'],
+                                              ['9', 'missing']])
+                self.assertEqual(peak_list, '2')
+
+    def test_normalize_leaves_row_indexes_an_ambiguous_reference_could_mean(self):
+        """With two experiment lists, a number alone doesn't say which
+        experiment is meant, so numbers which would change are left alone."""
+
+        experiments, references, _ = self._experiments_entry(['2', '3'], ['1', '.'], references=[('2', '1-2')])
+        self.assertEqual(experiments, [[['2', '1-2'], ['3', '1-3']], [['1', '2-1'], ['2', '2-.']]])
+        self.assertEqual(references, [['2', '1-2']])
+
+        # When nothing refers to them there is nothing to break
+        experiments, _, _ = self._experiments_entry(['2', '3'], ['5', '.'], references=[('.', 'none')])
+        self.assertEqual(experiments, [[['1', '1-2'], ['2', '1-3']], [['1', '2-5'], ['2', '2-.']]])
+
+    def test_normalize_does_not_give_a_row_the_number_of_a_missing_one(self):
+        """A reference to an experiment which was removed must not become a
+        reference to whichever experiment is given its number."""
+
+        experiments, references, _ = self._experiments_entry(['1', '3'], references=[('3', '1-3'), ('2', 'removed')])
+        self.assertEqual(experiments, [[['1', '1-1'], ['3', '1-3']]])
+        self.assertEqual(references, [['3', '1-3'], ['2', 'removed']])
+
+        # A number which no experiment would be given does no harm
+        experiments, references, _ = self._experiments_entry(['1', '3'], references=[('3', '1-3'), ('4', 'removed')])
+        self.assertEqual(experiments, [[['1', '1-1'], ['2', '1-3']]])
+        self.assertEqual(references, [['2', '1-3'], ['4', 'removed']])
+
+    def test_normalize_ignores_empty_loops_when_following_a_row_index(self):
+        """An empty loop has no rows a reference could be to, so it doesn't
+        make a reference by number alone ambiguous."""
+
+        experiments, references, _ = self._experiments_entry(['2', '3'], [], references=[('3', '1-3')])
+        self.assertEqual(experiments, [[['1', '1-2'], ['2', '1-3']], []])
+        self.assertEqual(references, [['2', '1-3']])
+
+    def test_normalize_does_not_number_a_row_index_which_is_a_reference(self):
+        """_Assembly_segment_description.Assembly_segment_ID is marked as a row
+        index, but says which segment is described, so it follows the segment
+        rather than counting 1, 2, 3."""
+
+        entry = Entry.from_scratch('1')
+        assembly = Saveframe.from_scratch('assembly', 'Assembly')
+        assembly.add_tags([['Sf_category', 'assembly'], ['Sf_framecode', 'assembly'], ['ID', '1'], ['Entry_ID', '1']])
+        segments = Loop.from_scratch('_Assembly_segment')
+        segments.add_tag(['ID', 'Entry_ID', 'Assembly_ID'])
+        segments.add_data([['4', '1', '1'], ['5', '1', '1'], ['6', '1', '1']])
+        descriptions = Loop.from_scratch('_Assembly_segment_description')
+        descriptions.add_tag(['Assembly_segment_ID', 'Code', 'Entry_ID', 'Assembly_ID'])
+        descriptions.add_data([['6', 'third', '1', '1'], ['5', 'second', '1', '1']])
+        assembly.add_loop(segments)
+        assembly.add_loop(descriptions)
+        entry.add_saveframe(assembly)
+
+        entry.normalize()
+        self.assertEqual(segments.get_tag('ID'), ['1', '2', '3'])
+        self.assertEqual(sorted(descriptions.get_tag(['Assembly_segment_ID', 'Code'])),
+                         [['2', 'second'], ['3', 'third']])
+
+    def test_normalize_sorts_rows_by_ordinal(self):
+        """Rows are sorted by their ordinal as a number. One without an
+        ordinal stays after the row it follows, however the blank is written,
+        rather than causing the others to be sorted as text."""
+
+        def normalized(*ordinals):
+            entry = Entry.from_scratch('1')
+            frame = Saveframe.from_scratch('entry_information', 'Entry')
+            frame.add_tags([['Sf_category', 'entry_information'], ['Sf_framecode', 'entry_information'], ['ID', '1']])
+            loop = Loop.from_scratch('_Entry_author')
+            loop.add_tag(['Ordinal', 'Family_name'])
+            loop.add_data([[_, f'was {_}'] for _ in ordinals])
+            frame.add_loop(loop)
+            entry.add_saveframe(frame)
+            entry.normalize()
+            self.assertEqual([str(_) for _ in loop.get_tag('Ordinal')], [str(_ + 1) for _ in range(len(ordinals))])
+            return [_[4:] for _ in loop.get_tag('Family_name')]
+
+        self.assertEqual(normalized('10', '2', '1'), ['1', '2', '10'])
+        self.assertEqual(normalized(10, 2, 1), ['1', '2', '10'])
+        for null in ('.', '?', None):
+            with self.subTest(null=null):
+                self.assertEqual(normalized('10', null, '9', '2'), ['2', '9', '10', str(null)])
+                self.assertEqual(normalized(null, '2', '1'), [str(null), '1', '2'])
+        self.assertEqual(normalized('10', 'b', '2'), ['10', 'b', '2'])
+
     def test_normalize_keeps_blank_references_to_a_row_index_blank(self):
         """A row with no index gets a number, but a blank reference is not a
         reference to that row, so it must stay blank rather than follow it."""
@@ -533,6 +707,134 @@ class TestEntry(unittest.TestCase):
         entry.normalize()
         self.assertEqual(entry['entity_1'].get_tag('Nonpolymer_comp_ID'), ['ZN2'])
         self.assertEqual(entry['entity_1']['_Entity_comp_index'].get_tag('Comp_ID'), ['ZN2'])
+
+    def test_normalize_keeps_blank_references_to_a_saveframe_blank(self):
+        """Numbering a saveframe which had no ID says nothing about the blank
+        references to its category: they aren't references to that saveframe,
+        whether or not there is a label beside them. The entry's own ID is the
+        exception, as there is only one entry a blank Entry_ID could mean."""
+
+        def build(null):
+            entry = Entry.from_scratch('15000')
+            for name, category in (('entry_information', 'Entry'), ('entity_1', 'Entity'), ('entity_2', 'Entity'),
+                                   ('chem_comp_ZN', 'Chem_comp'), ('assembly', 'Assembly')):
+                frame = Saveframe.from_scratch(name, category)
+                frame.add_tags([['Sf_category', name if category == 'Entry' else category.lower()],
+                                ['Sf_framecode', name], ['ID', null]])
+                if category != 'Entry':
+                    frame.add_tag('Entry_ID', null)
+                entry.add_saveframe(frame)
+            loop = Loop.from_scratch('_Entity_assembly')
+            loop.add_tag(['ID', 'Entity_ID', 'Entity_label'])
+            loop.add_data([['1', null, '$entity_1'], ['2', null, '$chem_comp_ZN'], ['3', null, null],
+                           ['4', null, '$entity_2']])
+            entry['assembly'].add_loop(loop)
+            return entry
+
+        for null in ('.', '?', None):
+            with self.subTest(null=null):
+                entry = build(null)
+                entry.normalize()
+                ids = entry['assembly']['_Entity_assembly'].get_tag('Entity_ID')
+                self.assertEqual([str(_) for _ in ids], ['1', str(null), str(null), '2'])
+                self.assertEqual(entry['entity_2'].get_tag('Entry_ID'), ['15000'])
+
+    @staticmethod
+    def _add_frame(entry, category, prefix, name, *tags, **loops):
+        """Adds a saveframe with the given tags, and a loop for each category
+        given as a list of the tags followed by the rows."""
+
+        frame = Saveframe.from_scratch(name, prefix)
+        frame.add_tags([['Sf_category', category], ['Sf_framecode', name], *tags])
+        for loop_category, (names, *rows) in loops.items():
+            loop = Loop.from_scratch(loop_category)
+            loop.add_tag(names)
+            loop.add_data(rows)
+            frame.add_loop(loop)
+        entry.add_saveframe(frame)
+        return frame
+
+    def test_normalize_gives_rows_the_number_of_their_own_saveframe(self):
+        """The rows of a loop which give the number of the saveframe they are
+        in get its new number, whatever that number used to mean and however
+        many saveframes had it."""
+
+        columns = ['ID', 'Comp_ID', 'Entity_ID']
+        for ids in (('.', '2'), (None, 2), ('2', '.'), ('2', '1'), ('1', '1'), ('.', '.'), ('3', '3')):
+            with self.subTest(ids=ids):
+                entry = Entry.from_scratch('1')
+                for position, number in enumerate(ids):
+                    self._add_frame(entry, 'entity', 'Entity', f'entity_{position}', ['ID', number],
+                                    Entity_comp_index=[columns, ['1', 'ALA', number], ['2', 'GLY', '.']])
+                entry.normalize()
+                self.assertEqual(sorted(str(_['ID'][0]) for _ in entry), ['1', '2'])
+                for frame in entry:
+                    self.assertEqual([str(_) for _ in frame['_Entity_comp_index'].get_tag('Entity_ID')],
+                                     [str(frame['ID'][0])] * 2)
+
+    def test_normalize_saveframe_with_no_id_to_give_its_rows(self):
+        """A chem_comp's ID is a code rather than a number, so it can't be
+        made up. Without one its rows keep the code they have."""
+
+        for tags in ([], [['ID', '.']], [['ID', None]]):
+            with self.subTest(tags=tags):
+                entry = Entry.from_scratch('1')
+                frame = self._add_frame(entry, 'chem_comp', 'Chem_comp', 'chem_comp_ZN', *tags,
+                                        Chem_comp_atom=[['Atom_ID', 'Comp_ID'], ['ZN', 'ZN']])
+                entry.normalize()
+                self.assertEqual(frame['_Chem_comp_atom'].get_tag('Comp_ID'), ['ZN'])
+
+    def test_normalize_saveframe_with_no_category(self):
+        """A saveframe with no category isn't numbered, and nor are its rows."""
+
+        for tags in ([], [['Name', 'x']], [['ID', '4']]):
+            with self.subTest(tags=tags):
+                entry = Entry.from_scratch('1')
+                frame = Saveframe.from_scratch('entity', 'Entity')
+                frame.add_tags(tags)
+                loop = Loop.from_scratch('_Entity_comp_index')
+                loop.add_tag(['ID', 'Entity_ID'])
+                loop.add_data([['1', '.'], ['2', '4']])
+                frame.add_loop(loop)
+                entry.add_saveframe(frame)
+                entry.normalize()
+                self.assertEqual(loop.get_tag('Entity_ID'), ['.', '4'])
+
+    def test_normalize_pairs_each_label_with_its_own_id(self):
+        """A loop describing several atoms has a label and an ID for each, and
+        each label supplies its own ID only."""
+
+        entry = Entry.from_scratch('1')
+        for number in ('1', '2', '3'):
+            self._add_frame(entry, 'entity', 'Entity', f'entity_{number}', ['ID', number])
+        labels = [f'Entity_label_{_}' for _ in (1, 2, 3)]
+        ids = [f'Entity_ID_{_}' for _ in (1, 2, 3)]
+        frame = self._add_frame(entry, 'assembly', 'Assembly', 'assembly', ['ID', '1'],
+                                Angle=[['ID', *labels, *ids],
+                                       ['1', '$entity_2', '$entity_3', '$entity_1', '.', '.', '.'],
+                                       ['2', '$entity_3', '.', '.', '.', '2', '1']])
+        entry.normalize()
+        self.assertEqual(frame['_Angle'].get_tag(ids), [['2', '3', '1'], ['3', '2', '1']])
+
+    def test_normalize_still_follows_a_renumbered_saveframe(self):
+        """A reference which isn't blank follows the saveframe it names, when
+        that is given a new number."""
+
+        entry = Entry.from_scratch('15000')
+        for name, number in (('entity_1', '7'), ('entity_2', '.')):
+            frame = Saveframe.from_scratch(name, 'Entity')
+            frame.add_tags([['Sf_category', 'entity'], ['Sf_framecode', name], ['ID', number]])
+            entry.add_saveframe(frame)
+        assembly = Saveframe.from_scratch('assembly', 'Assembly')
+        assembly.add_tags([['Sf_category', 'assembly'], ['Sf_framecode', 'assembly'], ['ID', '1']])
+        loop = Loop.from_scratch('_Entity_assembly')
+        loop.add_tag(['ID', 'Entity_ID'])
+        loop.add_data([['1', '7'], ['2', '.']])
+        assembly.add_loop(loop)
+        entry.add_saveframe(assembly)
+
+        entry.normalize()
+        self.assertEqual(loop.get_tag('Entity_ID'), ['1', '.'])
 
     def test_repair_insert_mandatory_tags(self):
         """InsertMandatoryTags (105): a missing required free tag arrives as '?'."""
