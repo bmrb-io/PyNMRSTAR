@@ -1,65 +1,95 @@
 use pyo3::prelude::*;
 use pyo3::exceptions::PyValueError;
-use memchr::memchr_iter;
+use memchr::{memchr2_iter, memchr_iter};
 use std::borrow::Cow;
 
 pub const RESERVED_KEYWORDS: [&str; 5] = ["data_", "save_", "loop_", "stop_", "global_"];
 
-/// Fix multiline semicolon values where content appears on the same line as the semicolon.
-/// Transforms patterns like `\n;content\n` to `\n;\ncontent\n`.
-/// This is equivalent to the regex: `\n;([^\n]+?)\n` -> `\n;\n$1\n`
+/// Prepare data for the tokenizer: convert DOS and old Mac line endings to newlines, and fix
+/// multiline semicolon values where content appears on the same line as the semicolon.
+/// The latter transforms patterns like `\n;content\n` to `\n;\ncontent\n`, which is equivalent
+/// to the regex: `\n;([^\n]+?)\n` -> `\n;\n$1\n`
+///
+/// The data is borrowed unless it had to be changed, which few files need.
 ///
 /// Returns the rewritten data along with the line numbers, *in the rewritten
 /// data*, of each line a break was inserted after. Every inserted break pushes
 /// the rest of the file down a line, so anything reporting a position has to
 /// undo that before naming a line of the file the user actually has.
-pub fn fix_multiline_semicolons(data: Cow<'_, str>) -> (Cow<'_, str>, Vec<usize>) {
+pub fn normalize(data: &str) -> (Cow<'_, str>, Vec<usize>) {
+    let bytes = data.as_bytes();
+
+    // One pass finds both what needs converting and what may need fixing: carriage returns and
+    //  semicolons are rare, where newlines (which the pattern starts with) are not
+    let mut has_carriage_return = false;
+    let semicolons = memchr2_iter(b';', b'\r', bytes).take_while(|&pos| {
+        has_carriage_return = bytes[pos] == b'\r';
+        !has_carriage_return
+    });
+    let (fixed, inserted_lines) = fix_multiline_semicolons(data, semicolons);
+    if !has_carriage_return {
+        return (fixed.map_or(Cow::Borrowed(data), Cow::Owned), inserted_lines);
+    }
+
+    let converted = data.replace("\r\n", "\n").replace('\r', "\n");
+    let (fixed, inserted_lines) = fix_multiline_semicolons(&converted, memchr_iter(b';', converted.as_bytes()));
+    (Cow::Owned(fixed.unwrap_or(converted)), inserted_lines)
+}
+
+/// Insert a newline after each semicolon which starts a line and is followed by content, given
+/// the positions of the data's semicolons in order. Returns None if nothing needed inserting,
+/// and the line numbers described by normalize().
+fn fix_multiline_semicolons(data: &str, semicolons: impl Iterator<Item = usize>) -> (Option<String>, Vec<usize>) {
     let bytes = data.as_bytes();
     let len = bytes.len();
-
-    // Quick check: if no semicolons exist, return as-is
-    if memchr::memchr(b';', bytes).is_none() {
-        return (data, Vec::new());
-    }
 
     // Only allocated once a newline needs inserting, as most files need none
     let mut result: Option<String> = None;
     let mut last_end = 0;
     let mut inserted_lines: Vec<usize> = Vec::new();
+    // The number of newlines before `counted_to`
+    let (mut newline_count, mut counted_to) = (0, 0);
 
-    // Find all newlines and check if pattern `\n;[^\n]+\n` follows
-    for (newline_count, nl_pos) in memchr_iter(b'\n', bytes).enumerate() {
-        // Check if we have `\n;` pattern (need at least 2 more chars: ; and something)
-        if nl_pos + 2 < len && bytes[nl_pos + 1] == b';' {
-            let after_semi = nl_pos + 2;
-            // Check if next char is NOT a newline (meaning there's content on same line)
-            if bytes[after_semi] != b'\n' {
-                // Find the next newline after the semicolon
-                if memchr::memchr(b'\n', &bytes[after_semi..]).is_some() {
-                    // We found the pattern: \n;[content]\n
-                    // Copy everything up to and including \n;
-                    let result = result.get_or_insert_with(|| String::with_capacity(len + 64));
-                    result.push_str(&data[last_end..after_semi]);
-                    // Insert the extra newline
-                    result.push('\n');
-                    // The semicolon sits on the line after the newlines seen so
-                    // far, plus one line for each break already inserted above it
-                    inserted_lines.push(newline_count + 2 + inserted_lines.len());
-                    // Update position to continue from the content
-                    last_end = after_semi;
-                }
-            }
+    // Set once the data has no more lines. The remaining semicolons are still read, as the
+    //  caller learns what else the data holds from being asked for them.
+    let mut last_line = false;
+
+    for semicolon in semicolons {
+        // Check if we have the `\n;` pattern, with at least one more character after it
+        if last_line || semicolon == 0 || bytes[semicolon - 1] != b'\n' || semicolon + 1 >= len {
+            continue;
         }
+        let after_semi = semicolon + 1;
+        // Check if next char is NOT a newline (meaning there's content on same line)
+        if bytes[after_semi] == b'\n' {
+            continue;
+        }
+        // Find the next newline after the semicolon. Without one, there is no line after
+        //  this one to start with a semicolon either.
+        if memchr::memchr(b'\n', &bytes[after_semi..]).is_none() {
+            last_line = true;
+            continue;
+        }
+        // We found the pattern: \n;[content]\n
+        // Copy everything up to and including \n;
+        let result = result.get_or_insert_with(|| String::with_capacity(len + 64));
+        result.push_str(&data[last_end..after_semi]);
+        // Insert the extra newline
+        result.push('\n');
+        // The semicolon sits on the line after the newlines before it, plus one line for
+        //  each break already inserted above it
+        newline_count += memchr_iter(b'\n', &bytes[counted_to..semicolon]).count();
+        counted_to = semicolon;
+        inserted_lines.push(newline_count + 1 + inserted_lines.len());
+        // Update position to continue from the content
+        last_end = after_semi;
     }
 
-    match result {
-        None => (data, inserted_lines),
-        Some(mut result) => {
-            // Append remaining data
-            result.push_str(&data[last_end..]);
-            (Cow::Owned(result), inserted_lines)
-        }
+    if let Some(result) = &mut result {
+        // Append remaining data
+        result.push_str(&data[last_end..]);
     }
+    (result, inserted_lines)
 }
 
 pub fn is_reserved_keyword(token: &str) -> bool {
@@ -300,4 +330,48 @@ impl Quoting {
 /// Whether the string begins with a (Unicode) whitespace character.
 fn starts_with_whitespace(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize;
+
+    /// normalize() as it was first written: the line endings converted, then every newline
+    /// looked at for a semicolon after it.
+    fn normalize_reference(data: &str) -> (String, Vec<usize>) {
+        let data = data.replace("\r\n", "\n").replace('\r', "\n");
+        let bytes = data.as_bytes();
+        let mut result = String::new();
+        let mut last_end = 0;
+        let mut inserted_lines = Vec::new();
+        for (newline_count, nl_pos) in bytes.iter().enumerate().filter(|(_, &b)| b == b'\n').map(|(i, _)| i).enumerate() {
+            if nl_pos + 2 < bytes.len() && bytes[nl_pos + 1] == b';' && bytes[nl_pos + 2] != b'\n'
+                && bytes[nl_pos + 2..].contains(&b'\n')
+            {
+                result.push_str(&data[last_end..nl_pos + 2]);
+                result.push('\n');
+                inserted_lines.push(newline_count + 2 + inserted_lines.len());
+                last_end = nl_pos + 2;
+            }
+        }
+        result.push_str(&data[last_end..]);
+        (result, inserted_lines)
+    }
+
+    #[test]
+    fn normalize_matches_the_reference() {
+        // Every string of up to 7 of the characters which matter
+        let alphabet = [b';', b'\n', b'\r', b'a'];
+        for len in 0..=7u32 {
+            for mut n in 0..4usize.pow(len) {
+                let mut data = String::new();
+                for _ in 0..len {
+                    data.push(alphabet[n % 4] as char);
+                    n /= 4;
+                }
+                let (normalized, inserted_lines) = normalize(&data);
+                assert_eq!((normalized.into_owned(), inserted_lines), normalize_reference(&data), "data {:?}", data);
+            }
+        }
+    }
 }

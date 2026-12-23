@@ -8,7 +8,7 @@ use pyo3::types::{IntoPyDict, PyList, PyString};
 use pyo3::{import_exception, intern};
 
 use crate::scan::{self, Window};
-use crate::utils::{fix_multiline_semicolons, is_reserved_keyword, starts_with_ignore_case};
+use crate::utils::{is_reserved_keyword, normalize, starts_with_ignore_case};
 
 // Import the ParsingError exception from pynmrstar.exceptions
 import_exception!(pynmrstar.exceptions, ParsingError);
@@ -53,7 +53,7 @@ pub struct TokenizerState<'a> {
     /// Line number (0-based) where non-standard whitespace was first encountered, if any.
     pub unusual_whitespace_line: Option<usize>,
     /// Lines this tokenizer's data gained over the file it was read from, from
-    /// fix_multiline_semicolons() splitting `;content` in two. See source_line().
+    /// normalize() splitting `;content` in two. See source_line().
     inserted_lines: Vec<usize>,
     /// The classes of the bytes around index, which ordinary tokens are found with
     window: Window,
@@ -399,6 +399,8 @@ struct StringCache {
     shift: u32,
 }
 
+/// Aligned so that a slot is always within one cache line: the slots are read at random
+#[repr(align(32))]
 struct CacheSlot {
     /// The key of the token in this slot (see StringCache::key()), and the string created for it
     key: (u64, u64),
@@ -1621,12 +1623,10 @@ pub fn parse(
     // Convert to PyObject if Some
     let schema = schema.map(|s| s.clone().into());
 
-    // Preprocess data (same as Python's Parser.load_data)
-    // Fix DOS line endings
-    // The data is borrowed from Python, and only copied if it needs changing
-    let data = if data.contains('\r') { Cow::Owned(data.replace("\r\n", "\n").replace("\r", "\n")) } else { Cow::Borrowed(data) };
-    // Change '\n; data ' started multi-lines to '\n;\ndata'
-    let (data, inserted_lines) = fix_multiline_semicolons(data);
+    // Preprocess data (same as Python's Parser.load_data): fix DOS line endings, and change
+    //  '\n; data ' started multi-lines to '\n;\ndata'. The data is borrowed from Python, and only
+    //  copied if it needs changing.
+    let (data, inserted_lines) = normalize(data);
 
     // Create tokenizer and load data
     let mut tokenizer = TokenizerState::new();

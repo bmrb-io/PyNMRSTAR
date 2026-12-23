@@ -90,14 +90,21 @@ pub fn next_ordinary(bytes: &[u8], window: &mut Window, pos: &mut usize, line: &
         }
         let newlines = window.newline >> offset;
         let not_whitespace = !window.whitespace >> offset;
+        // Counting bits is slow on the x86 processors a build must allow for, which have no
+        //  instruction for it, and most tokens do not start a line
         if not_whitespace == 0 {
             // The rest of the window is whitespace
-            *line += newlines.count_ones() as usize;
+            if newlines != 0 {
+                *line += newlines.count_ones() as usize;
+            }
             at = window.base + WINDOW;
             continue;
         }
         let passed = not_whitespace.trailing_zeros();
-        *line += (newlines & ((1u64 << passed) - 1)).count_ones() as usize;
+        let newlines = newlines & ((1u64 << passed) - 1);
+        if newlines != 0 {
+            *line += newlines.count_ones() as usize;
+        }
         break at + passed as usize;
     };
     *pos = start;
