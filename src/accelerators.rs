@@ -7,7 +7,7 @@ use pyo3::import_exception;
 use pyo3::intern;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use crate::utils::Quoting;
+use crate::utils::{copy_short, push_short, Quoting};
 
 import_exception!(pynmrstar.exceptions, InvalidStateError);
 
@@ -150,7 +150,7 @@ impl<'py> AsciiString<'py> {
 fn put(out: &mut [MaybeUninit<u8>], at: usize, bytes: &[u8]) {
     let target = &mut out[at..at + bytes.len()];
     // SAFETY: target is exactly as long as bytes, and u8 and MaybeUninit<u8> have the same layout
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), target.as_mut_ptr() as *mut u8, bytes.len()) };
+    unsafe { copy_short(bytes.as_ptr(), target.as_mut_ptr() as *mut u8, bytes.len()) };
 }
 
 /// Fill `out[from..to]` with spaces.
@@ -161,7 +161,9 @@ fn put_spaces(out: &mut [MaybeUninit<u8>], from: usize, to: usize) {
 
 /// The name and value of a saveframe tag: the first two items of each tag in Saveframe._tags.
 /// A tag's first item is None here if the tag has no items, and its second if it has only one.
-pub struct Tags<'py>(Vec<(Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>)>);
+pub struct Tags<'py>(Vec<Tag<'py>>);
+
+type Tag<'py> = (Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Tags<'py> {
     type Error = PyErr;
@@ -402,8 +404,21 @@ impl Measured {
 
     /// Add the value of a column of the current row, which differs from the one above it.
     /// Values must be added in order.
+    #[inline(always)]
     fn add(&mut self, row_idx: usize, col_idx: usize, value: &Bound<'_, PyString>, category: &str) -> PyResult<()> {
         let s = value.to_str()?;
+        // Most values are numbers and names which are written as they are
+        if s.is_empty() || !Quoting::is_plainly_bare(s.as_bytes()) {
+            return self.add_quoted(row_idx, col_idx, s, category);
+        }
+        push_short(&mut self.text, s.as_bytes());
+        self.added(col_idx, s.len(), false);
+        Ok(())
+    }
+
+    /// Add a value which may need quoting.
+    #[inline(never)]
+    fn add_quoted(&mut self, row_idx: usize, col_idx: usize, s: &str, category: &str) -> PyResult<()> {
         if s.is_empty() {
             return Err(PyValueError::new_err(format!(
                 "Cannot generate NMR-STAR for entry, as empty strings are not valid tag values in NMR-STAR. Please either replace the empty strings with None objects, or set pynmrstar.definitions.STR_CONVERSION_DICT[''] = None.\nLoop: {} Row: {} Column: {}",
@@ -414,8 +429,14 @@ impl Measured {
         self.ascii &= ascii;
         let start = self.text.len();
         quoting.write(s, &mut self.text);
-        let len = self.text.len() - start;
-        if quoting.is_multiline() {
+        self.added(col_idx, self.text.len() - start, quoting.is_multiline());
+        Ok(())
+    }
+
+    /// Note the value whose `len` bytes of text have just been added.
+    #[inline(always)]
+    fn added(&mut self, col_idx: usize, len: usize, multiline: bool) {
+        if multiline {
             self.multiline_size += len + 5;
         } else {
             // Track width (but not for multiline values), +3 for spacing
@@ -426,8 +447,7 @@ impl Measured {
         }
         let row_start = self.changed.len() - self.num_cols.div_ceil(64);
         self.changed[row_start + col_idx / 64] |= 1 << (col_idx % 64);
-        self.ends.push(self.text.len() * 2 + quoting.is_multiline() as usize);
-        Ok(())
+        self.ends.push(self.text.len() * 2 + multiline as usize);
     }
 
     /// The columns of a row whose values differ from the ones above them.
@@ -581,8 +601,12 @@ impl<'a, 'py> Reader<'a, 'py> {
 
     /// Read a value which is not the same object as the one above it.
     fn read_new(&mut self, py: Python<'py>, row_idx: usize, col_idx: usize, value: Bound<'py, PyAny>) -> PyResult<()> {
-        let unchanged = if self.converter.is_unchanged(&value) { value.as_ptr() } else { std::ptr::null_mut() };
-        let string_val = self.converter.convert(py, value)?;
+        let (unchanged, string_val) = if self.converter.is_unchanged(&value) {
+            // SAFETY: a value which is unchanged is a str
+            (value.as_ptr(), unsafe { value.cast_into_unchecked::<PyString>() })
+        } else {
+            (std::ptr::null_mut(), self.converter.convert(py, value)?)
+        };
         // A value which is the same string as the one above it is already measured
         let previous = &mut self.previous[col_idx];
         if !previous.as_ref().is_some_and(|previous| previous.is(&string_val)) {

@@ -207,6 +207,17 @@ impl Quoting {
         Self::classify(s).0
     }
 
+    /// Whether a non-empty value is seen at once to be ASCII which is written as it is: it
+    /// has only plain bytes (see all_plain()), and its first is none which a value can not
+    /// start with unquoted or which a keyword starts with. Other values may be too, which
+    /// classify() tells.
+    #[inline(always)]
+    pub fn is_plainly_bare(bytes: &[u8]) -> bool {
+        // Whitespace, quotes and b'#' are not plain, so are not to be looked for here; and no
+        //  keyword is shorter than five bytes
+        all_plain(bytes) && bytes[0] != b'_' && (bytes.len() < 5 || !matches!(bytes[0] | 0x20, b'd' | b's' | b'l' | b'g'))
+    }
+
     /// Determine how a non-empty value must be quoted, and whether it is all ASCII.
     pub fn classify(s: &str) -> (Quoting, bool) {
         // Most values are numbers and short names, none of whose bytes have any flags
@@ -342,7 +353,7 @@ impl Quoting {
 /// Whether every byte is ASCII from b'(' up. No such byte has any QUOTE_FLAGS: whitespace and
 /// both quotes come before b'('. (Some bytes below b'(' have no flags either, which is for the
 /// caller to find out.) Eight bytes are tested at a time, as values are mostly short.
-#[inline]
+#[inline(always)]
 fn all_plain(bytes: &[u8]) -> bool {
     const ONES: u64 = u64::MAX / 255;
     // The high bit of each byte which is not plain, among others. Subtracting b'(' from each
@@ -381,6 +392,48 @@ fn all_plain(bytes: &[u8]) -> bool {
     }
 }
 
+/// Copy `len` bytes, which are most often few: up to sixteen are copied as two words, halves
+/// or pairs which overlap as they need to, rather than by a call.
+///
+/// # Safety
+/// `src` must be valid for reading `len` bytes, `dst` for writing them, and they must not overlap.
+#[inline(always)]
+pub unsafe fn copy_short(src: *const u8, dst: *mut u8, len: usize) {
+    use std::ptr::{read_unaligned, write_unaligned};
+    // SAFETY: each read and write is within the first `len` bytes, by the test before it
+    unsafe {
+        if len > 16 {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        } else if len >= 8 {
+            let (first, last) = (read_unaligned(src as *const u64), read_unaligned(src.add(len - 8) as *const u64));
+            write_unaligned(dst as *mut u64, first);
+            write_unaligned(dst.add(len - 8) as *mut u64, last);
+        } else if len >= 4 {
+            let (first, last) = (read_unaligned(src as *const u32), read_unaligned(src.add(len - 4) as *const u32));
+            write_unaligned(dst as *mut u32, first);
+            write_unaligned(dst.add(len - 4) as *mut u32, last);
+        } else if len >= 2 {
+            let (first, last) = (read_unaligned(src as *const u16), read_unaligned(src.add(len - 2) as *const u16));
+            write_unaligned(dst as *mut u16, first);
+            write_unaligned(dst.add(len - 2) as *mut u16, last);
+        } else if len == 1 {
+            *dst = *src;
+        }
+    }
+}
+
+/// Append bytes, which are most often few, to a buffer.
+#[inline(always)]
+pub fn push_short(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.reserve(bytes.len());
+    // SAFETY: there is room for the bytes after those of the buffer, which a slice of
+    //  something else can not overlap, and they are part of it once written
+    unsafe {
+        copy_short(bytes.as_ptr(), out.as_mut_ptr().add(out.len()), bytes.len());
+        out.set_len(out.len() + bytes.len());
+    }
+}
+
 /// Whether the string begins with a (Unicode) whitespace character.
 fn starts_with_whitespace(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_whitespace())
@@ -388,7 +441,24 @@ fn starts_with_whitespace(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{all_plain, normalize, Quoting, QUOTE_FLAGS};
+    use super::{all_plain, normalize, push_short, Quoting, QUOTE_FLAGS};
+
+    /// push_short() appends what extend_from_slice() does.
+    #[test]
+    fn push_short_appends_the_bytes() {
+        let source: Vec<u8> = (0..100u8).collect();
+        for before in [0, 1, 7, 33] {
+            for len in 0..=40 {
+                for start in [0, 1, 50] {
+                    let mut out = vec![b'x'; before];
+                    let mut expected = out.clone();
+                    push_short(&mut out, &source[start..start + len]);
+                    expected.extend_from_slice(&source[start..start + len]);
+                    assert_eq!(out, expected, "{len} bytes after {before}");
+                }
+            }
+        }
+    }
 
     /// all_plain() says of every string what looking at each of its bytes does, and is never
     /// true of a string with a byte which has QUOTE_FLAGS.
@@ -433,11 +503,20 @@ mod tests {
                 let flags = s.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
                 let expected = (Quoting::of_flags(&s, flags), s.is_ascii());
                 assert!(Quoting::classify(&s) == expected, "{s:?}");
+                if Quoting::is_plainly_bare(s.as_bytes()) {
+                    assert!(expected == (Quoting::Bare, true), "{s:?}");
+                }
                 // And with enough before and after it to be read a word at a time
                 // And long enough for what follows a newline to be skipped
                 let longer = format!("{s}{}{s}", "x".repeat(130));
                 let flags = longer.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
                 assert!(Quoting::classify(&longer) == (Quoting::of_flags(&longer, flags), longer.is_ascii()), "{longer:?}");
+                for prefix in ["d", "S", "l", "G", "_", "data", "DATA_", "glob"] {
+                    let prefixed = format!("{prefix}{s}");
+                    if Quoting::is_plainly_bare(prefixed.as_bytes()) {
+                        assert!(Quoting::classify(&prefixed) == (Quoting::Bare, true), "{prefixed:?}");
+                    }
+                }
                 let long = format!("12345678{s}12345678");
                 let flags = long.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
                 assert!(Quoting::classify(&long) == (Quoting::of_flags(&long, flags), long.is_ascii()), "{long:?}");
