@@ -6,6 +6,8 @@ Release notes
 
 Minor improvements:
 
+- Reading NMR-STAR is a little over twice as fast, and writing it is about twice as fast. What is read and written is
+  unchanged.
 - ``import pynmrstar`` is about three times as fast, as ``requests`` is now only imported when needed.
 - Minor parser improvements in worst-case scenarios.
 

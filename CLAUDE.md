@@ -75,6 +75,7 @@ Entry (represents an NMR-STAR entry, e.g., BMRB entry 15000)
 | `pynmrstar/schema.py` | Schema validation using BMRB dictionary |
 | `pynmrstar/_internal.py` | File I/O, network requests, JSON serialization |
 | `src/parser.rs` | Rust parser (performance-critical) |
+| `src/scan.rs` | Finds the parser's ordinary tokens 64 bytes at a time (SSE2, NEON, or portable code) |
 | `src/accelerators.rs` | Rust formatting for loops/saveframes |
 
 ### Rust/Python Boundary
