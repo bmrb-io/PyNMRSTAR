@@ -214,8 +214,18 @@ impl Quoting {
             return (Self::of_flags(s, 0), true);
         }
         let mut flags = 0u8;
-        for &b in s.as_bytes() {
-            flags |= QUOTE_FLAGS[b as usize];
+        let mut rest = s.as_bytes();
+        while !rest.is_empty() {
+            let (chunk, after) = rest.split_at(rest.len().min(64));
+            for &b in chunk {
+                flags |= QUOTE_FLAGS[b as usize];
+            }
+            // A value with a newline is a multiline value whatever else is in it, and those
+            //  can be long: all that the rest of it has to say is whether it is ASCII
+            if flags & QF_NEWLINE != 0 {
+                return (Self::of_flags(s, flags), flags & QF_NON_ASCII == 0 && after.is_ascii());
+            }
+            rest = after;
         }
         (Self::of_flags(s, flags), flags & QF_NON_ASCII == 0)
     }
@@ -406,6 +416,15 @@ mod tests {
     /// classify() finds the quoting which the flags of every byte give.
     #[test]
     fn classify_matches_the_flags_of_every_byte() {
+        // What follows a newline is still looked at for whether it is ASCII
+        for (after, ascii) in [("", true), ("x", true), ("\u{e9}", false), ("\n;", true), ("\n;\u{e9}", false)] {
+            for len in [0, 1, 62, 63, 64, 65, 200] {
+                let s = format!("a\n{}{after}", "x".repeat(len));
+                let flags = s.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
+                assert!(Quoting::classify(&s) == (Quoting::of_flags(&s, flags), ascii), "{s:?}");
+            }
+        }
+
         let alphabet = ["a", "(", "&", " ", "'", "\"", "\n", "_", "#", ";", "\u{e9}", "\u{a0}", "data_", "stop_"];
         let mut indices = [0usize; 4];
         loop {
@@ -415,6 +434,10 @@ mod tests {
                 let expected = (Quoting::of_flags(&s, flags), s.is_ascii());
                 assert!(Quoting::classify(&s) == expected, "{s:?}");
                 // And with enough before and after it to be read a word at a time
+                // And long enough for what follows a newline to be skipped
+                let longer = format!("{s}{}{s}", "x".repeat(130));
+                let flags = longer.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
+                assert!(Quoting::classify(&longer) == (Quoting::of_flags(&longer, flags), longer.is_ascii()), "{longer:?}");
                 let long = format!("12345678{s}12345678");
                 let flags = long.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
                 assert!(Quoting::classify(&long) == (Quoting::of_flags(&long, flags), long.is_ascii()), "{long:?}");
