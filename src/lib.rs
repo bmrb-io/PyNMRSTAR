@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 
 mod accelerators;
 mod parser;
+mod scan;
 mod utils;
 
 // The module is safe to run without the GIL, so free-threaded Python (3.14t and later) can parse

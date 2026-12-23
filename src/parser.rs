@@ -3,9 +3,11 @@ use std::collections::HashSet;
 
 use pyo3::prelude::*;
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
 use pyo3::types::{IntoPyDict, PyList, PyString};
 use pyo3::{import_exception, intern};
 
+use crate::scan::{self, Window};
 use crate::utils::{fix_multiline_semicolons, is_reserved_keyword, starts_with_ignore_case};
 
 // Import the ParsingError exception from pynmrstar.exceptions
@@ -53,6 +55,8 @@ pub struct TokenizerState<'a> {
     /// Lines this tokenizer's data gained over the file it was read from, from
     /// fix_multiline_semicolons() splitting `;content` in two. See source_line().
     inserted_lines: Vec<usize>,
+    /// The classes of the bytes around index, which ordinary tokens are found with
+    window: Window,
 }
 
 impl<'a> TokenizerState<'a> {
@@ -65,6 +69,7 @@ impl<'a> TokenizerState<'a> {
             last_delimiter: ' ',
             unusual_whitespace_line: None,
             inserted_lines: Vec::new(),
+            window: Window::none(),
         }
     }
 
@@ -76,6 +81,7 @@ impl<'a> TokenizerState<'a> {
         self.last_delimiter = ' ';
         self.unusual_whitespace_line = None;
         self.inserted_lines.clear();
+        self.window = Window::none();
     }
 
     /// Translate a line number in the data being tokenized back to the line of
@@ -219,6 +225,15 @@ impl<'a> TokenizerState<'a> {
     }
 
     pub fn get_token(&mut self) -> Result<Option<(usize, usize)>, String> {
+        // Nearly every token is an ordinary one, which is found without looking at each byte
+        let bytes = self.full_data.as_bytes();
+        if let Some((start, end, _)) = scan::next_ordinary(bytes, &mut self.window, &mut self.index, &mut self.line_no) {
+            self.last_delimiter = if bytes[start] == b'$' && end - start > 1 { '$' } else { ' ' };
+            self.token_line = self.source_line(self.line_no + 1);
+            return Ok(Some((start, end)));
+        }
+        // Anything else is read a byte at a time, from where the whitespace before it ended
+
         // Reset delimiter
         self.last_delimiter = '?';
 
@@ -390,15 +405,35 @@ struct CacheSlot {
     string: Option<Py<PyString>>,
 }
 
+/// For each token length a key can hold, the bytes of its two words which belong to the token
+static KEY_MASKS: [(u64, u64); 16] = {
+    let mut masks = [(0u64, 0u64); 16];
+    let mut len = 0;
+    while len < 16 {
+        masks[len] = if len < 8 {
+            ((1u64 << (8 * len)) - 1, 0)
+        } else if len == 8 {
+            (u64::MAX, 0)
+        } else {
+            (u64::MAX, (1u64 << (8 * (len - 8))) - 1)
+        };
+        len += 1;
+    }
+    masks
+};
+
 impl StringCache {
     /// The longest token cached: its bytes and its length must fit in the 16 bytes of a key
     const MAX_LEN: usize = 15;
+
+    /// A key no token has: no key has a length this large in its last byte
+    const NO_KEY: (u64, u64) = (u64::MAX, u64::MAX);
 
     /// A cache sized for parsing data_len bytes: larger files have more distinct values, but a
     /// small file should not pay to allocate a large cache.
     fn new(data_len: usize) -> Self {
         let bits = (data_len / 64).max(1).ilog2().clamp(8, 15);
-        let slots = (0..1usize << bits).map(|_| CacheSlot { key: (0, 0), string: None }).collect();
+        let slots = (0..1usize << bits).map(|_| CacheSlot { key: Self::NO_KEY, string: None }).collect();
         StringCache { slots, shift: 64 - bits }
     }
 
@@ -424,13 +459,30 @@ impl StringCache {
         (low, high | (len as u64) << 56)
     }
 
+    /// The key() of the token of `len` bytes (at most MAX_LEN) at the start of `bytes`, for a
+    /// token which is followed by enough data to read 16 bytes whatever its length. There is
+    /// then no need to branch on the length, which is as good as random.
+    #[inline(always)]
+    fn key_within(bytes: &[u8; 16], len: usize) -> (u64, u64) {
+        let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let (low_mask, high_mask) = KEY_MASKS[len];
+        (low & low_mask, (high & high_mask) | (len as u64) << 56)
+    }
+
     /// The Python string for a token.
     #[inline]
     fn get<'py>(&mut self, py: Python<'py>, token: &str) -> Bound<'py, PyString> {
         if token.len() > Self::MAX_LEN {
             return PyString::new(py, token);
         }
-        let key = Self::key(token.as_bytes());
+        self.get_keyed(py, Self::key(token.as_bytes()), token, 0, token.len())
+    }
+
+    /// The Python string for the token `data[start..end]`, which is at most MAX_LEN bytes and
+    /// has the given key.
+    #[inline(always)]
+    fn get_keyed<'py>(&mut self, py: Python<'py>, key: (u64, u64), data: &str, start: usize, end: usize) -> Bound<'py, PyString> {
         // Multiply-shift hashing of each half of the key
         let hash = key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ key.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         let slot = &mut self.slots[(hash >> self.shift) as usize];
@@ -439,6 +491,12 @@ impl StringCache {
                 return string.bind(py).clone();
             }
         }
+        Self::fill(py, slot, key, &data[start..end])
+    }
+
+    /// Create the string of a token which is not in the cache, replacing whichever was in its slot.
+    #[inline(never)]
+    fn fill<'py>(py: Python<'py>, slot: &mut CacheSlot, key: (u64, u64), token: &str) -> Bound<'py, PyString> {
         let string = PyString::new(py, token);
         slot.key = key;
         slot.string = Some(string.clone().unbind());
@@ -478,9 +536,175 @@ impl TokenValue {
     }
 }
 
-struct LoopStatistics {
-    total_data_items: usize,
-    loop_count: usize,
+/// The value above the next one of a column, which most values are equal to.
+#[derive(Clone, Copy)]
+struct Above {
+    /// The StringCache::key() of the value, LONG_KEY if it is too long to have one, or NO_KEY
+    key: (u64, u64),
+    /// Its string, which the row above keeps alive
+    string: *mut ffi::PyObject,
+}
+
+/// The rows of the loop being read, which are built as its values are.
+///
+/// Each row is a Python list, filled in place: it is not reachable from Python until the loop is
+/// complete. A value equal to the one above it shares its string, as do equal short values
+/// throughout the file (see StringCache) - NMR-STAR is repetitive enough that few values need a
+/// string of their own.
+struct LoopRows {
+    /// The number of values in a row
+    columns: usize,
+    /// The column of the next value
+    column: usize,
+    /// The row being filled, when column is not 0. Owned.
+    row: *mut ffi::PyObject,
+    /// The complete rows. Owned.
+    rows: Vec<*mut ffi::PyObject>,
+    above: Vec<Above>,
+    /// The text of the value above, for the columns whose Above has LONG_KEY
+    above_long: Vec<TokenValue>,
+    /// The last value added, for error messages
+    last: Option<TokenValue>,
+}
+
+impl LoopRows {
+    /// The key of a value too long for the string cache. No token has this length in its key.
+    const LONG_KEY: (u64, u64) = (0, 0xFE << 56);
+
+    fn new() -> Self {
+        LoopRows {
+            columns: 0,
+            column: 0,
+            row: std::ptr::null_mut(),
+            rows: Vec::new(),
+            above: Vec::new(),
+            above_long: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Discard any rows, and start a loop with the given number of columns.
+    fn start(&mut self, _py: Python, columns: usize) {
+        self.release();
+        self.columns = columns;
+        self.above.clear();
+        self.above.resize(columns, Above { key: StringCache::NO_KEY, string: std::ptr::null_mut() });
+        self.above_long.clear();
+        self.above_long.resize(columns, TokenValue { start: 0, end: 0 });
+        self.last = None;
+    }
+
+    /// Release the rows which were never added to a loop. Requires the thread to be attached to
+    /// the interpreter, as it is throughout parsing.
+    fn release(&mut self) {
+        // SAFETY: each pointer is an owned reference to a list. A row being filled has null
+        //  items, which the deallocation of a list allows.
+        unsafe {
+            if !self.row.is_null() {
+                ffi::Py_DECREF(self.row);
+            }
+            for row in self.rows.drain(..) {
+                ffi::Py_DECREF(row);
+            }
+        }
+        self.row = std::ptr::null_mut();
+        self.column = 0;
+    }
+
+    /// Whether any value has been added
+    fn has_values(&self) -> bool {
+        self.column != 0 || !self.rows.is_empty()
+    }
+
+    /// Add the next value: an ordinary token, `data[start..end]`.
+    #[inline(always)]
+    fn push_ordinary(&mut self, py: Python, data: &str, start: usize, end: usize, cache: &mut StringCache) -> PyResult<()> {
+        let bytes = data.as_bytes();
+        let len = end - start;
+        if len > StringCache::MAX_LEN || bytes.len() - start < 16 {
+            return self.push_value(py, TokenValue { start, end }, data, "", cache);
+        }
+        let key = StringCache::key_within(bytes[start..start + 16].try_into().unwrap(), len);
+        let above = &mut self.above[self.column];
+        let string = if above.key == key {
+            // SAFETY: the string is that of the value above, which is in the row above
+            unsafe { ffi::Py_INCREF(above.string) };
+            above.string
+        } else {
+            let string = cache.get_keyed(py, key, data, start, end).into_ptr();
+            *above = Above { key, string };
+            string
+        };
+        self.push_string(py, string)
+    }
+
+    /// Add the next value, whatever kind of token it is.
+    fn push_value(&mut self, py: Python, value: TokenValue, data: &str, rewritten: &str, cache: &mut StringCache) -> PyResult<()> {
+        let text = value.as_str(data, rewritten);
+        let above = self.above[self.column];
+        let key = if text.len() <= StringCache::MAX_LEN { StringCache::key(text.as_bytes()) } else { Self::LONG_KEY };
+        let same = above.key == key
+            && (key != Self::LONG_KEY || self.above_long[self.column].as_str(data, rewritten) == text);
+        let string = if same {
+            // SAFETY: the string is that of the value above, which is in the row above
+            unsafe { ffi::Py_INCREF(above.string) };
+            above.string
+        } else {
+            let string = if key == Self::LONG_KEY {
+                self.above_long[self.column] = value;
+                PyString::new(py, text).into_ptr()
+            } else {
+                cache.get_keyed(py, key, text, 0, text.len()).into_ptr()
+            };
+            self.above[self.column] = Above { key, string };
+            string
+        };
+        self.last = Some(value);
+        self.push_string(py, string)
+    }
+
+    /// Add the next value, given an owned reference to its string.
+    #[inline(always)]
+    fn push_string(&mut self, py: Python, string: *mut ffi::PyObject) -> PyResult<()> {
+        if self.column == 0 {
+            // SAFETY: the thread is attached to the interpreter
+            let row = unsafe { ffi::PyList_New(self.columns as ffi::Py_ssize_t) };
+            if row.is_null() {
+                // SAFETY: the reference is owned, and is not used again
+                unsafe { ffi::Py_DECREF(string) };
+                return Err(PyErr::fetch(py));
+            }
+            self.row = row;
+        }
+        // SAFETY: row is a new list of `columns` items, of which item `column` (which is less
+        //  than `columns`) has not been set
+        unsafe { ffi::PyList_SET_ITEM(self.row, self.column as ffi::Py_ssize_t, string) };
+        self.column += 1;
+        if self.column == self.columns {
+            self.rows.push(self.row);
+            self.row = std::ptr::null_mut();
+            self.column = 0;
+        }
+        Ok(())
+    }
+
+    /// Move the complete rows into a Python list.
+    fn take<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        // SAFETY: the list is new, and each of its items is set once, to an owned reference
+        unsafe {
+            let list = Bound::from_owned_ptr_or_err(py, ffi::PyList_New(self.rows.len() as ffi::Py_ssize_t))?;
+            for (index, row) in self.rows.drain(..).enumerate() {
+                ffi::PyList_SET_ITEM(list.as_ptr(), index as ffi::Py_ssize_t, row);
+            }
+            Ok(list.cast_into_unchecked())
+        }
+    }
+}
+
+impl Drop for LoopRows {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 struct ParserContext<'a> {
@@ -492,10 +716,10 @@ struct ParserContext<'a> {
     entry: Py<PyAny>,
     current_saveframe: Option<Py<PyAny>>,
     current_loop: Option<Py<PyAny>>,
-    loop_data: Vec<TokenValue>,  // Store indices instead of materialized strings
+    /// The rows of the loop being read
+    rows: LoopRows,
     /// The text of the tokens which had to be changed, which TokenValues can refer to
     rewritten: String,
-    seen_data: bool,
     in_loop: bool,
     _source: String,
     raise_parse_warnings: bool,
@@ -506,9 +730,6 @@ struct ParserContext<'a> {
     source_dict: Py<PyAny>,
     add_tags_kwargs: Py<PyAny>,
     add_data_kwargs: Py<PyAny>,
-    // Loop pre-allocation tracking by loop type
-    loop_statistics: std::collections::HashMap<String, LoopStatistics>,
-    current_loop_type: Option<String>,
     current_loop_tags_len: usize,
     warned_unusual_whitespace: bool,
     // The entry's saveframe list, and the names of the saveframes in it. Saveframes are
@@ -609,9 +830,8 @@ impl<'a> ParserContext<'a> {
             entry,
             current_saveframe: None,
             current_loop: None,
-            loop_data: Vec::new(),
+            rows: LoopRows::new(),
             rewritten: String::new(),
-            seen_data: false,
             in_loop: false,
             _source: source,
             raise_parse_warnings,
@@ -622,8 +842,6 @@ impl<'a> ParserContext<'a> {
             source_dict,
             add_tags_kwargs,
             add_data_kwargs,
-            loop_statistics: std::collections::HashMap::new(),
-            current_loop_type: None,
             current_loop_tags_len: 0,
             warned_unusual_whitespace: false,
         })
@@ -1048,8 +1266,7 @@ fn parse_saveframe_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             )?;
 
             ctx.current_loop = Some(new_loop.into());
-            ctx.loop_data.clear();
-            ctx.seen_data = false;
+            ctx.rows.start(py, 0);
             ctx.in_loop = true;
 
             parse_loop_tags(py, ctx)?;
@@ -1160,19 +1377,6 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 
         // Check if this is a tag
         if token.starts_with('_') && ctx.delimiter == ' ' {
-            // Extract loop type from first tag (e.g., "_Entry_author.Ordinal" -> "_Entry_author")
-            if tags.is_empty() {
-                let loop_type = if let Some(dot_pos) = token.find('.') {
-                    token[..dot_pos].to_string()
-                } else {
-                    // Tag without a dot - use the whole tag as loop type
-                    token.to_string()
-                };
-
-                // Store loop type first
-                ctx.current_loop_type = Some(loop_type);
-            }
-
             // Capture tag as TokenValue
             let tag_value = ctx.token_value();
 
@@ -1197,30 +1401,9 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 
             add_loop_to_saveframe(py, ctx)?;
 
-            // Preallocate loop_data Vec based on number of tags
-            // Use adaptive sizing based on loop type statistics
             let tags_len = tags.len();
             ctx.current_loop_tags_len = tags_len;
-            if tags_len > 0 {
-                let estimated_rows = if let Some(loop_type) = &ctx.current_loop_type {
-                    // Look up statistics for this specific loop type
-                    if let Some(stats) = ctx.loop_statistics.get(loop_type) {
-                        let avg_items_per_loop = stats.total_data_items / stats.loop_count;
-                        (avg_items_per_loop / tags_len).max(10) // At least 10 rows
-                    } else {
-                        // First time seeing this loop type: use reasonable default
-                        100
-                    }
-                } else {
-                    // No loop type detected (shouldn't happen): use default
-                    100
-                };
-                // Never reserve for more values than the rest of the input could hold: each
-                //  takes at least one character and a separator. Otherwise a loop with many
-                //  tags and little data reserves far more memory than the file is large.
-                let remaining = ctx.tokenizer.full_data.len().saturating_sub(ctx.tokenizer.index);
-                ctx.loop_data.reserve((tags_len * estimated_rows).min(remaining / 2));
-            }
+            ctx.rows.start(py, tags_len);
 
             // Parse loop data (without consuming current token)
             parse_loop_data(py, ctx)?;
@@ -1249,6 +1432,46 @@ fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
     let saveframe = ctx.current_saveframe.as_ref().unwrap().bind(py);
     saveframe.getattr(intern!(py, "_loops"))?.cast_into::<PyList>()?.append(loop_obj)?;
     Ok(())
+}
+
+/// Read the values of a loop which follow the current token, for as long as they are ordinary
+/// tokens - as all but a few are - without the bookkeeping which get_token() does for each token.
+/// The first token which needs a closer look is left unread, for get_token() to return: a
+/// comment, a quoted or semicolon-delimited value, anything not ASCII, and what could be a tag
+/// or a keyword.
+fn read_ordinary_values(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
+    let ParserContext { tokenizer, rows, string_cache, line_number, .. } = ctx;
+    let data: &str = &tokenizer.full_data;
+    let bytes = data.as_bytes();
+    // Kept in local variables, rather than in the tokenizer, for the duration of the loop
+    let mut window = tokenizer.window;
+    let (mut pos, mut line) = (tokenizer.index, tokenizer.line_no);
+    let mut last: Option<(usize, usize, usize)> = None;
+
+    let result = loop {
+        let Some((start, end, flags)) = scan::next_ordinary(bytes, &mut window, &mut pos, &mut line) else {
+            break Ok(());
+        };
+        // Every keyword ends with an underscore
+        if flags != 0 && (flags & scan::START_UNDERSCORE != 0 || bytes[end - 1] == b'_') {
+            pos = start;
+            break Ok(());
+        }
+        if let Err(error) = rows.push_ordinary(py, data, start, end, string_cache) {
+            break Err(error);
+        }
+        last = Some((start, end, line));
+    };
+
+    tokenizer.window = window;
+    tokenizer.index = pos;
+    tokenizer.line_no = line;
+    if let Some((start, end, line)) = last {
+        // What reading the last of the values with get_token() would have left behind
+        rows.last = Some(TokenValue { start, end });
+        *line_number = tokenizer.source_line(line + 1);
+    }
+    result
 }
 
 fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
@@ -1281,7 +1504,7 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 }
             }
 
-            if !ctx.seen_data {
+            if !ctx.rows.has_values() {
                 if ctx.raise_parse_warnings {
                     return Err(ctx.raise_error("Loop with no data."));
                 } else {
@@ -1293,10 +1516,8 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             }
 
             // Add data to loop
-            if !ctx.loop_data.is_empty() {
-                // usize::is_multiple_of() would need Rust 1.87, raising the minimum for building from the sdist
-                #[allow(clippy::manual_is_multiple_of)]
-                if ctx.loop_data.len() % tags_len != 0 {
+            if ctx.rows.has_values() {
+                if ctx.rows.column != 0 {
                     let category = loop_obj.getattr(py, "category")?;
                     return Err(ctx.raise_error(&format!(
                         "The loop being parsed, '{}' does not have the expected number of data elements. \
@@ -1306,66 +1527,28 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                     )));
                 }
 
-                // Materialize TokenValues into Python strings only when passing to Python, as rows.
-                //  loop_data is cleared rather than taken below, so its buffer is reused by every loop.
-                let data_items_count = ctx.loop_data.len();
-                let full_data = &ctx.tokenizer.full_data;
-                let rewritten = &ctx.rewritten;
-                let cache = &mut ctx.string_cache;
-                // The text and string of the value above, in each column. Most values are the same
-                //  as the one above them, and comparing with it is cheaper than the cache.
-                let mut above: Vec<Option<(&str, Bound<PyString>)>> = vec![None; tags_len];
-                let rows = ctx.loop_data.chunks_exact(tags_len).map(|row| {
-                    PyList::new(py, row.iter().zip(above.iter_mut()).map(|(tv, above)| {
-                        let text = tv.as_str(full_data, rewritten);
-                        match above {
-                            Some((above_text, string)) if *above_text == text => string.clone(),
-                            _ => {
-                                let string = cache.get(py, text);
-                                *above = Some((text, string.clone()));
-                                string
-                            }
-                        }
-                    }))
-                });
-
                 // Unless the values need converting, the rows are added just as Loop.add_data() would
+                let rows = ctx.rows.take(py)?;
                 let loop_data = loop_obj.getattr(py, intern!(py, "data"))?.into_bound(py);
                 match loop_data.cast_exact::<PyList>() {
                     Ok(loop_data) if !ctx._convert_data_types => {
-                        for row in rows {
-                            loop_data.append(row?)?;
+                        if loop_data.is_empty() {
+                            // The loop was created to be read into, so nothing else has its (empty) list
+                            loop_obj.setattr(py, intern!(py, "data"), rows)?;
+                        } else {
+                            for row in rows.iter() {
+                                loop_data.append(row)?;
+                            }
                         }
                     }
                     _ => {
-                        let rows = PyList::new(py, rows.collect::<PyResult<Vec<_>>>()?)?;
                         loop_obj.call_method(py, "add_data", (rows,), Some(ctx.add_data_kwargs.bind(py).cast()?))?;
                     }
                 }
-
-                // Track statistics for adaptive pre-allocation by loop type
-                if let Some(loop_type) = &ctx.current_loop_type {
-                    let stats = ctx.loop_statistics.entry(loop_type.clone()).or_insert(LoopStatistics {
-                        total_data_items: 0,
-                        loop_count: 0,
-                    });
-                    stats.total_data_items += data_items_count;
-                    stats.loop_count += 1;
-                }
-            } else {
-                // Track empty loops too (for accurate statistics)
-                if let Some(loop_type) = &ctx.current_loop_type {
-                    let stats = ctx.loop_statistics.entry(loop_type.clone()).or_insert(LoopStatistics {
-                        total_data_items: 0,
-                        loop_count: 0,
-                    });
-                    stats.loop_count += 1;
-                }
             }
 
-            ctx.loop_data.clear();
+            ctx.rows.start(py, 0);
             ctx.current_loop = None;
-            ctx.current_loop_type = None;
             ctx.current_loop_tags_len = 0;
             ctx.in_loop = false;
             break;
@@ -1398,18 +1581,19 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                     token
                 );
 
-                if !ctx.loop_data.is_empty() {
-                    let last_value = ctx.loop_data.last().unwrap().as_str(&ctx.tokenizer.full_data, &ctx.rewritten);
+                if let Some(last) = ctx.rows.last {
+                    let last_value = last.as_str(&ctx.tokenizer.full_data, &ctx.rewritten);
                     error.push_str(&format!(" Last loop data element parsed: '{}'.", last_value));
                 }
 
                 return Err(ctx.raise_error(&error));
             }
 
-            // Store token as indices or materialized string
             let token_value = ctx.token_value();
-            ctx.loop_data.push(token_value);
-            ctx.seen_data = true;
+            ctx.rows.push_value(py, token_value, &ctx.tokenizer.full_data, &ctx.rewritten, &mut ctx.string_cache)?;
+
+            // The values which follow this one are nearly all ordinary tokens
+            read_ordinary_values(py, ctx)?;
         }
 
         // Get next token
@@ -1474,6 +1658,8 @@ mod tests {
                 let expected = (u64::from_le_bytes(packed[..8].try_into().unwrap()),
                                 u64::from_le_bytes(packed[8..].try_into().unwrap()));
                 assert_eq!(StringCache::key(token), expected, "start {} len {}", start, len);
+                let following: &[u8; 16] = data[start..start + 16].try_into().unwrap();
+                assert_eq!(StringCache::key_within(following, len), expected, "start {} len {}", start, len);
             }
         }
     }
