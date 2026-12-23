@@ -29,7 +29,7 @@ impl<'a, 'py> Converter<'a, 'py> {
         let exact_dict = dict.and_then(|d| d.cast_exact::<PyDict>().ok());
         let str_lookup = match (dict, exact_dict) {
             (None, _) => false,
-            (Some(_), Some(d)) => d.keys().iter().any(|key| {
+            (Some(_), Some(d)) => d.iter().any(|(key, _)| {
                 !(key.is_none()
                     || key.is_exact_instance_of::<PyBool>()
                     || key.is_exact_instance_of::<PyInt>()
@@ -173,7 +173,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Tags<'py> {
             let mut all_lists = true;
             for tag in list.iter() {
                 match tag.cast_exact::<PyList>() {
-                    Ok(tag) => tags.push((tag.get_item(0).ok(), tag.get_item(1).ok())),
+                    Ok(tag) => {
+                        let mut items = tag.iter();
+                        tags.push((items.next(), items.next()));
+                    }
                     Err(_) => {
                         all_lists = false;
                         break;
@@ -220,10 +223,10 @@ pub fn format_saveframe<'py>(
         loops.push(text);
     }
 
-    // The tag name, or "" if it is not a string
-    fn tag_name<'a>(name: &'a Option<Bound<'_, PyAny>>) -> &'a str {
+    // The name of each tag, or "" if it is not a string
+    let names: Vec<&str> = tags.iter().map(|(name, _)| {
         name.as_ref().and_then(|name| name.cast::<PyString>().ok()).and_then(|s| s.to_str().ok()).unwrap_or("")
-    }
+    }).collect();
 
     // Everything before the loops: the comment, which goes before the saveframe, the saveframe
     //  header, and the tags
@@ -232,19 +235,17 @@ pub fn format_saveframe<'py>(
     result.extend_from_slice(b"save_");
     result.extend_from_slice(name.as_bytes());
     result.push(b'\n');
-    let mut ascii = comment.is_ascii() && name.is_ascii() && tag_prefix.is_ascii();
 
     // Calculate maximum tag width for formatting
-    let max_width = tags.iter()
-        .filter(|(name, _)| name.is_some())
-        .map(|(name, _)| tag_prefix.len() + 1 + tag_name(name).len())
+    let max_width = tags.iter().zip(&names)
+        .filter(|((name, _), _)| name.is_some())
+        .map(|(_, name)| tag_prefix.len() + 1 + name.len())
         .max()
         .unwrap_or(0);
 
     // Process and print each tag
-    for (tag_name_object, tag_value) in &tags {
+    for ((_, tag_value), &tag_name) in tags.iter().zip(&names) {
         let Some(tag_value) = tag_value else { continue };
-        let tag_name = tag_name(tag_name_object);
 
         // Skip empty tags if requested
         if skip_empty_tags {
@@ -263,8 +264,7 @@ pub fn format_saveframe<'py>(
                 name, tag_name
             )));
         }
-        let (quoting, value_ascii) = Quoting::classify(string_val);
-        ascii &= value_ascii && tag_name.is_ascii();
+        let quoting = Quoting::of(string_val);
 
         result.extend_from_slice(b"   ");
         result.extend_from_slice(tag_prefix.as_bytes());
@@ -287,7 +287,7 @@ pub fn format_saveframe<'py>(
     // The loops follow, and then the saveframe is closed. The loops are most of a saveframe, so
     //  when everything is ASCII they are copied straight into the string returned.
     const CLOSE: &[u8] = b"\nsave_\n";
-    ascii &= loops_ascii;
+    let ascii = loops_ascii && result.is_ascii();
     let total = result.len() + loops.iter().map(|text| text.len()).sum::<usize>() + CLOSE.len();
 
     if ascii {
@@ -387,8 +387,9 @@ impl Measured {
             widths: vec![4; num_cols], // minimum width of 4
             multiline_size: 0,
             changed: Vec::with_capacity(num_rows * num_cols.div_ceil(64)),
-            text: Vec::new(),
-            ends: Vec::new(),
+            // Room for a first few rows' values, which is all that many loops have
+            text: Vec::with_capacity(num_cols * num_rows.min(8) * 8),
+            ends: Vec::with_capacity(num_cols * num_rows.min(8)),
             ascii: true,
         }
     }
@@ -635,6 +636,50 @@ impl<'a, 'py> Reader<'a, 'py> {
     }
 }
 
+/// A row of the data, which has more rows than the index.
+#[cfg(not(any(Py_GIL_DISABLED, PyPy, GraalPy, pynmrstar_portable)))]
+#[inline(always)]
+fn row_at<'py>(data: &Bound<'py, PyList>, row_idx: usize) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: the index is within the list, which can not change while its item is read and
+    //  a reference taken to it, as the thread is attached to the interpreter throughout
+    unsafe {
+        debug_assert!((row_idx as ffi::Py_ssize_t) < ffi::PyList_GET_SIZE(data.as_ptr()));
+        Ok(Bound::from_borrowed_ptr(data.py(), ffi::PyList_GET_ITEM(data.as_ptr(), row_idx as ffi::Py_ssize_t)))
+    }
+}
+
+#[cfg(any(Py_GIL_DISABLED, PyPy, GraalPy, pynmrstar_portable))]
+fn row_at<'py>(data: &Bound<'py, PyList>, row_idx: usize) -> PyResult<Bound<'py, PyAny>> {
+    data.get_item(row_idx)
+}
+
+/// The names of a loop's tags: Loop._tags.
+pub struct TagNames<'py>(Vec<Bound<'py, PyString>>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for TagNames<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        // Loop._tags is a list of strings, which can be used as they are
+        if let Ok(list) = obj.cast_exact::<PyList>() {
+            let mut names = Vec::with_capacity(list.len());
+            for name in list.iter() {
+                match name.cast_into::<PyString>() {
+                    // The text of each is needed, which not every string has
+                    Ok(name) if name.to_str().is_ok() => names.push(name),
+                    _ => break,
+                }
+            }
+            if names.len() == list.len() {
+                return Ok(TagNames(names));
+            }
+        }
+        // Anything else is read as any sequence of strings is, or is the error that reading it as one is
+        let names: Vec<String> = obj.extract()?;
+        Ok(TagNames(names.into_iter().map(|name| PyString::new(obj.py(), &name)).collect()))
+    }
+}
+
 /// The length of a row which is a list or a tuple.
 fn sequence_len(row: &Bound<'_, PyAny>) -> Option<usize> {
     if let Ok(list) = row.cast::<PyList>() {
@@ -650,12 +695,13 @@ fn sequence_len(row: &Bound<'_, PyAny>) -> Option<usize> {
 #[pyo3(signature = (tags, category, data, skip_empty_loops=false, str_conversion_dict=None))]
 pub fn format_loop<'py>(
     py: Python<'py>,
-    tags: Vec<String>,
+    tags: TagNames<'py>,
     category: &str,
     data: &Bound<'py, PyAny>,
     skip_empty_loops: bool,
     str_conversion_dict: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyString>> {
+    let tags = tags.0;
     // Loop.data is a list; anything else is read as a sequence of sequences into one
     let data = match data.cast::<PyList>() {
         Ok(list) => list.clone(),
@@ -692,7 +738,7 @@ pub fn format_loop<'py>(
         header.push_str("      ");
         header.push_str(category);
         header.push('.');
-        header.push_str(tag);
+        header.push_str(tag.to_str()?);
         header.push('\n');
     }
     header.push('\n');
@@ -718,7 +764,7 @@ pub fn format_loop<'py>(
     let num_rows = data.len();
     let mut row_idx = 0;
     while row_idx < num_rows.min(data.len()) {
-        let row = data.get_item(row_idx)?;
+        let row = row_at(&data, row_idx)?;
         let row_len = match sequence_len(&row) {
             Some(len) => Ok(len),
             None => Err(Row::new(row.clone())?),

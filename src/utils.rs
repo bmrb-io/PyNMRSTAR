@@ -209,6 +209,10 @@ impl Quoting {
 
     /// Determine how a non-empty value must be quoted, and whether it is all ASCII.
     pub fn classify(s: &str) -> (Quoting, bool) {
+        // Most values are numbers and short names, none of whose bytes have any flags
+        if all_plain(s.as_bytes()) {
+            return (Self::of_flags(s, 0), true);
+        }
         let mut flags = 0u8;
         for &b in s.as_bytes() {
             flags |= QUOTE_FLAGS[b as usize];
@@ -325,6 +329,48 @@ impl Quoting {
     }
 }
 
+/// Whether every byte is ASCII from b'(' up. No such byte has any QUOTE_FLAGS: whitespace and
+/// both quotes come before b'('. (Some bytes below b'(' have no flags either, which is for the
+/// caller to find out.) Eight bytes are tested at a time, as values are mostly short.
+#[inline]
+fn all_plain(bytes: &[u8]) -> bool {
+    const ONES: u64 = u64::MAX / 255;
+    // The high bit of each byte which is not plain, among others. Subtracting b'(' from each
+    //  byte borrows - setting that byte's high bit - for a byte below it. A borrow can spill
+    //  into the bytes above, but only when there is a byte to report anyway.
+    #[inline(always)]
+    fn not_plain(word: u64) -> u64 {
+        (word.wrapping_sub(ONES * b'(' as u64) | word) & (ONES * 0x80)
+    }
+    #[inline(always)]
+    fn word(bytes: &[u8]) -> u64 {
+        u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
+    }
+    #[inline(always)]
+    fn half(bytes: &[u8]) -> u64 {
+        u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")) as u64
+    }
+
+    let len = bytes.len();
+    if len >= 8 {
+        // Whole words, and then the last eight bytes, which may overlap the last of them
+        let mut found = not_plain(word(&bytes[len - 8..]));
+        for chunk in bytes.chunks_exact(8) {
+            found |= not_plain(word(chunk));
+        }
+        found == 0
+    } else if len >= 4 {
+        // The first and last four bytes, which overlap unless there are eight
+        not_plain(half(bytes) | half(&bytes[len - 4..]) << 32) == 0
+    } else if len > 0 {
+        // The first, middle and last bytes are all of up to three; the rest is filled with plain bytes
+        let filled = ONES * b'0' as u64;
+        not_plain(filled << 24 | bytes[0] as u64 | (bytes[len / 2] as u64) << 8 | (bytes[len - 1] as u64) << 16) == 0
+    } else {
+        true
+    }
+}
+
 /// Whether the string begins with a (Unicode) whitespace character.
 fn starts_with_whitespace(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_whitespace())
@@ -332,7 +378,61 @@ fn starts_with_whitespace(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{all_plain, normalize, Quoting, QUOTE_FLAGS};
+
+    /// all_plain() says of every string what looking at each of its bytes does, and is never
+    /// true of a string with a byte which has QUOTE_FLAGS.
+    #[test]
+    fn all_plain_matches_a_bytewise_check() {
+        let plain = |bytes: &[u8]| bytes.iter().all(|&b| (b'('..0x80).contains(&b));
+        for byte in 0..=255u8 {
+            if QUOTE_FLAGS[byte as usize] != 0 {
+                assert!(!plain(&[byte]), "byte {byte} has flags");
+            }
+            // The byte at each position of strings of each length
+            for len in 1..=40 {
+                for position in 0..len {
+                    for filler in [b'(', b'0', b'z', 0x7F] {
+                        let mut bytes = vec![filler; len];
+                        bytes[position] = byte;
+                        assert_eq!(all_plain(&bytes), plain(&bytes), "byte {byte} at {position} of {len}");
+                    }
+                }
+            }
+        }
+        assert!(all_plain(b""));
+    }
+
+    /// classify() finds the quoting which the flags of every byte give.
+    #[test]
+    fn classify_matches_the_flags_of_every_byte() {
+        let alphabet = ["a", "(", "&", " ", "'", "\"", "\n", "_", "#", ";", "\u{e9}", "\u{a0}", "data_", "stop_"];
+        let mut indices = [0usize; 4];
+        loop {
+            for len in 1..=indices.len() {
+                let s: String = indices[..len].iter().map(|&i| alphabet[i]).collect();
+                let flags = s.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
+                let expected = (Quoting::of_flags(&s, flags), s.is_ascii());
+                assert!(Quoting::classify(&s) == expected, "{s:?}");
+                // And with enough before and after it to be read a word at a time
+                let long = format!("12345678{s}12345678");
+                let flags = long.bytes().fold(0, |flags, b| flags | QUOTE_FLAGS[b as usize]);
+                assert!(Quoting::classify(&long) == (Quoting::of_flags(&long, flags), long.is_ascii()), "{long:?}");
+            }
+            let mut position = 0;
+            while position < indices.len() {
+                indices[position] += 1;
+                if indices[position] < alphabet.len() {
+                    break;
+                }
+                indices[position] = 0;
+                position += 1;
+            }
+            if position == indices.len() {
+                break;
+            }
+        }
+    }
 
     /// normalize() as it was first written: the line endings converted, then every newline
     /// looked at for a semicolon after it.
