@@ -140,7 +140,7 @@ pub fn next_ordinary(bytes: &[u8], window: &mut Window, pos: &mut usize, line: &
 /// Classify 64 bytes. Returns three bitmaps, in which bit `i` describes byte `i`: the bytes at
 /// which an ordinary token stops (standard whitespace, form feeds, non-ASCII bytes), the
 /// newlines, and the unusual bytes (form feeds and non-ASCII bytes).
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2", not(pynmrstar_portable)))]
 #[inline(always)]
 fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     #[cfg(target_arch = "x86")]
@@ -171,7 +171,7 @@ fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     (stop, newline, unusual)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(pynmrstar_portable)))]
 #[inline(always)]
 fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     use std::arch::aarch64::*;
@@ -211,10 +211,10 @@ fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     }
 }
 
-#[cfg(not(any(
-    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
-    target_arch = "aarch64"
-)))]
+#[cfg(any(
+    pynmrstar_portable,
+    not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"), target_arch = "aarch64"))
+))]
 #[inline(always)]
 fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     classify_portable(block)
@@ -222,8 +222,7 @@ fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
 
 /// classify() without SIMD instructions, for the architectures with no implementation of their
 /// own - and what the others are tested against.
-#[cfg_attr(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"), target_arch = "aarch64"),
-           allow(dead_code))]
+#[allow(dead_code)]
 fn classify_portable(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     const STOP: u8 = 1;
     const NEWLINE: u8 = 2;

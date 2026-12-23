@@ -149,9 +149,10 @@ pub fn quote_value_str(s: &str) -> String {
     }
 
     let quoting = Quoting::of(s);
-    let mut result = String::with_capacity(quoting.quoted_len(s));
+    let mut result = Vec::with_capacity(quoting.quoted_len(s));
     quoting.write(s, &mut result);
-    result
+    // The value is written whole, and only ASCII is added to it
+    String::from_utf8(result).expect("a quoted string is valid UTF-8")
 }
 
 // Byte flags used to classify a value for quoting in a single pass
@@ -203,11 +204,21 @@ pub enum Quoting {
 impl Quoting {
     /// Determine how a non-empty value must be quoted.
     pub fn of(s: &str) -> Quoting {
-        let bytes = s.as_bytes();
+        Self::classify(s).0
+    }
+
+    /// Determine how a non-empty value must be quoted, and whether it is all ASCII.
+    pub fn classify(s: &str) -> (Quoting, bool) {
         let mut flags = 0u8;
-        for &b in bytes {
+        for &b in s.as_bytes() {
             flags |= QUOTE_FLAGS[b as usize];
         }
+        (Self::of_flags(s, flags), flags & QF_NON_ASCII == 0)
+    }
+
+    /// Determine how a non-empty value must be quoted, given the QUOTE_FLAGS of all of its bytes.
+    fn of_flags(s: &str, flags: u8) -> Quoting {
+        let bytes = s.as_bytes();
 
         if flags & QF_NEWLINE != 0 {
             // Handle embedded STAR format multiline comments
@@ -278,50 +289,37 @@ impl Quoting {
         }
     }
 
-    /// Write the quoted value of a single-line value to the start of `out`.
-    pub fn write_into(self, s: &str, out: &mut [u8]) {
-        let s = s.as_bytes();
-        match self {
-            Quoting::Single | Quoting::Double => {
-                let quote = if self == Quoting::Single { b'\'' } else { b'"' };
-                out[0] = quote;
-                out[1..=s.len()].copy_from_slice(s);
-                out[s.len() + 1] = quote;
-            }
-            _ => out[..s.len()].copy_from_slice(s),
-        }
-    }
-
     /// Append the quoted value to the output.
-    pub fn write(self, s: &str, out: &mut String) {
+    pub fn write(self, s: &str, out: &mut Vec<u8>) {
+        let bytes = s.as_bytes();
         match self {
-            Quoting::Bare | Quoting::Multiline => out.push_str(s),
+            Quoting::Bare | Quoting::Multiline => out.extend_from_slice(bytes),
             Quoting::Single => {
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
+                out.push(b'\'');
+                out.extend_from_slice(bytes);
+                out.push(b'\'');
             }
             Quoting::Double => {
-                out.push('"');
-                out.push_str(s);
-                out.push('"');
+                out.push(b'"');
+                out.extend_from_slice(bytes);
+                out.push(b'"');
             }
             Quoting::MultilineAppendNewline => {
-                out.push_str(s);
-                out.push('\n');
+                out.extend_from_slice(bytes);
+                out.push(b'\n');
             }
             Quoting::Embedded => {
                 if !s.starts_with('\n') {
-                    out.push_str("\n   ");
+                    out.extend_from_slice(b"\n   ");
                 }
                 let mut last_end = 0;
-                for i in memchr_iter(b'\n', s.as_bytes()) {
-                    out.push_str(&s[last_end..=i]);
-                    out.push_str("   ");
+                for i in memchr_iter(b'\n', bytes) {
+                    out.extend_from_slice(&bytes[last_end..=i]);
+                    out.extend_from_slice(b"   ");
                     last_end = i + 1;
                 }
-                out.push_str(&s[last_end..]);
-                out.push('\n');
+                out.extend_from_slice(&bytes[last_end..]);
+                out.push(b'\n');
             }
         }
     }
