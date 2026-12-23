@@ -7,8 +7,11 @@ from pynmrstar import definitions, Entry, Saveframe, Loop, utils
 
 
 def quote(value):
-    """A value as it is written."""
+    """A value as it is written: as quote_value() returns it, but for a value which is None once
+    STR_CONVERSION_DICT has been applied, which is written as a null value."""
 
+    if definitions.STR_CONVERSION_DICT.get(value, value) is None:
+        return '.'
     return utils.quote_value(value)
 
 

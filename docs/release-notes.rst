@@ -21,12 +21,15 @@ Bug fixes:
 - :py:func:`pynmrstar.utils.quote_value` returned what it had returned before for a value equal to the one given, even
   if the two are not written the same way: after ``Decimal('1.5')``, ``Decimal('1.50')`` was written as ``1.5``, and
   after ``0.0``, ``-0.0`` was written as ``0.0``. It also kept returning what a value was written as before
-  ``STR_CONVERSION_DICT`` was changed. It no longer remembers what it returned, so calling
-  ``quote_value.cache_clear()`` after changing ``STR_CONVERSION_DICT`` is no longer needed (and still works). Writing
-  entries, saveframes and loops was not affected.
-- :py:func:`pynmrstar.utils.quote_value` writes ``None`` as the null value ``.`` when ``STR_CONVERSION_DICT`` does not
-  say what to write for it, and does the same for a value which ``STR_CONVERSION_DICT`` converts to ``None``, as writing
-  entries, saveframes and loops already did. It wrote ``None``.
+  ``STR_CONVERSION_DICT`` was changed. Writing entries, saveframes and loops was not affected.
+
+Deprecations:
+
+- :py:func:`pynmrstar.utils.quote_value` no longer caches what it returns, which is what fixes the bug above, so a
+  change to ``STR_CONVERSION_DICT`` takes effect right away. ``quote_value.cache_clear()`` has nothing left to clear:
+  calling it still works, but does nothing other than raise a :py:exc:`DeprecationWarning`. Nothing in the library
+  calls ``quote_value()`` when writing NMR-STAR, so the cache no longer made writing faster; code which calls it
+  directly for many values will find it somewhat slower.
 
 3.6.3
 ~~~~~

@@ -11,9 +11,10 @@ WARNINGS:
    Attempting to use both will cause an issue since boolean True == 1 in python
    and False == 0.
 
- * A value which is None, or which STR_CONVERSION_DICT converts to None, is
-   written as the null value "." unless STR_CONVERSION_DICT says what to write
-   for None.
+ * utils.quote_value() no longer caches what it returns (it did up to version
+   3.6.3), so a change to STR_CONVERSION_DICT takes effect right away. Calling
+   utils.quote_value.cache_clear() after changing it is no longer needed, and
+   is deprecated.
 """
 
 NULL_VALUES = ['', ".", "?", None]

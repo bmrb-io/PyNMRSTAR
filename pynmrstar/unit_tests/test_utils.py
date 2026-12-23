@@ -29,11 +29,19 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(utils.quote_value(None), ".")
         self.assertRaises(ValueError, utils.quote_value, "")
 
+        # A change to STR_CONVERSION_DICT takes effect right away, as quote_value() has no cache
         definitions.STR_CONVERSION_DICT = {"loop_": "noloop_"}
-        utils.quote_value.cache_clear()
         self.assertEqual(utils.quote_value("loop_"), "noloop_")
         definitions.STR_CONVERSION_DICT = {None: "."}
-        utils.quote_value.cache_clear()
+        self.assertEqual(utils.quote_value("loop_"), "'loop_'")
+
+    def test_quote_value_cache_clear_is_deprecated(self):
+        """quote_value() had a cache to clear until 3.6.4. Code which clears it still runs, and is told to stop."""
+
+        with self.assertWarns(DeprecationWarning) as warned:
+            self.assertIsNone(utils.quote_value.cache_clear())
+        # The warning names the line which made the call
+        self.assertEqual(warned.filename, __file__)
 
     def test_quote_value_of_equal_values(self):
         """Values which are equal, but not written the same way, are each written their own way."""
@@ -52,7 +60,9 @@ class TestUtils(unittest.TestCase):
                                          "     1.5    -0.0   \n     1.50   0.0    \n\n   stop_\n")
 
     def test_quote_value_follows_the_conversion_dictionary(self):
-        """A change to STR_CONVERSION_DICT takes effect at once, and None is a null value unless it says otherwise."""
+        """A change to STR_CONVERSION_DICT takes effect at once. quote_value() returns what the dictionary has for
+        a value, as a string - "None" if that is None - where a value which is None, or converted to None, is
+        written as a null value in a loop or saveframe."""
 
         original = definitions.STR_CONVERSION_DICT
         test_loop = Loop.from_scratch('_Test')
@@ -61,14 +71,16 @@ class TestUtils(unittest.TestCase):
         try:
             self.assertEqual(utils.quote_value(True), "True")
             self.assertEqual(utils.quote_value('b'), "b")
-            for conversions, expected in (({None: '.', True: 'yes'}, ['.', 'b', 'yes']),
-                                          ({}, ['.', 'b', 'True']),
-                                          ({'b': None}, ['.', '.', 'True']),
-                                          ({None: '?', 'b': None}, ['?', '.', 'True']),
-                                          ({None: 'null value'}, ["'null value'", 'b', 'True'])):
+            for conversions, quoted, expected in (
+                    ({None: '.', True: 'yes'}, ['.', 'b', 'yes'], ['.', 'b', 'yes']),
+                    ({}, ['None', 'b', 'True'], ['.', 'b', 'True']),
+                    ({'b': None}, ['None', 'None', 'True'], ['.', '.', 'True']),
+                    ({None: '?', 'b': None}, ['?', 'None', 'True'], ['?', '.', 'True']),
+                    ({None: None}, ['None', 'b', 'True'], ['.', 'b', 'True']),
+                    ({None: 'null value'}, ["'null value'", 'b', 'True'], ["'null value'", 'b', 'True'])):
                 definitions.STR_CONVERSION_DICT = conversions
-                self.assertEqual([utils.quote_value(value) for value in test_loop.data[0]], expected)
-                # Loops and saveframes write values the same way
+                self.assertEqual([utils.quote_value(value) for value in test_loop.data[0]], quoted)
+                # Loops and saveframes write values the same way as each other
                 self.assertEqual(str(test_loop).split('\n')[6].split(), ' '.join(expected).split())
                 test_saveframe = Saveframe.from_scratch('test', '_Test')
                 for tag, value in zip(test_loop.tags, test_loop.data[0]):

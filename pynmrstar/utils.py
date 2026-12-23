@@ -4,6 +4,7 @@
 import functools
 import json
 import os
+import warnings
 from typing import Iterable, Any, Dict
 
 import pynmrstar_parser
@@ -104,18 +105,26 @@ def quote_value(value: Any) -> str:
     Be mindful of the value of STR_CONVERSION_DICT as it will affect the
     way the value is converted to a string.
 
+    What this returns is not cached (it was, up to version 3.6.3), so a
+    change to STR_CONVERSION_DICT takes effect right away. Calling
+    quote_value.cache_clear() is deprecated: it does nothing but raise a
+    DeprecationWarning.
+
     """
 
     return pynmrstar_parser.quote_value(value, definitions.STR_CONVERSION_DICT)
 
 
-def _nothing_to_clear() -> None:
-    """ quote_value() used to remember what it had returned, and had to be told to forget it when
-    STR_CONVERSION_DICT changed. It no longer does, but code which clears its cache still works. """
+def _cache_clear() -> None:
+    """ Deprecated. quote_value() used to cache what it returned, and had to be told to clear that cache when
+    STR_CONVERSION_DICT changed. It no longer has a cache, so there is nothing to clear. """
+
+    warnings.warn('quote_value() no longer caches what it returns, so quote_value.cache_clear() does nothing. '
+                  'Changes to STR_CONVERSION_DICT take effect right away. Please remove the call.',
+                  DeprecationWarning, stacklevel=2)
 
 
-quote_value.cache_clear = _nothing_to_clear
-quote_value.clear_cache = _nothing_to_clear
+quote_value.cache_clear = _cache_clear
 
 
 def validate(entry_to_validate: 'entry_mod.Entry', schema: 'Schema' = None) -> None:
