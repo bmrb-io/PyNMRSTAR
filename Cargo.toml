@@ -13,3 +13,9 @@ memchr = "2"
 
 [build-dependencies]
 pyo3-build-config = "0.29"
+
+[profile.release]
+# The extension is one small crate, most of whose time goes to calls between it and PyO3:
+#  optimizing them together makes writing files around 7% faster, and reading them 2-3%
+lto = "fat"
+codegen-units = 1
