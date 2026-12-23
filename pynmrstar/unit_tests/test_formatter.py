@@ -7,14 +7,9 @@ from pynmrstar import definitions, Entry, Saveframe, Loop, utils
 
 
 def quote(value):
-    """A value as the formatters write it: converted as STR_CONVERSION_DICT asks, and written as a null
-    value if it is then None. (utils.quote_value() is not used for this as it writes such a None as "None",
-    and remembers what it returned for a value equal to this one, which may have been written differently:
-    Decimal('1.5') and Decimal('1.50') are equal.)"""
+    """A value as it is written."""
 
-    if value in definitions.STR_CONVERSION_DICT:
-        value = definitions.STR_CONVERSION_DICT[value]
-    return utils.pynmrstar_parser.quote_value("." if value is None else str(value))
+    return utils.quote_value(value)
 
 
 def reference_loop(loop):

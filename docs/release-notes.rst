@@ -1,13 +1,31 @@
 Release notes
 =============
 
-3.6.3
+3.6.4
 ~~~~~
 
 Minor improvements:
 
 - Reading NMR-STAR is a little over twice as fast, and writing it is about twice as fast. What is read and written is
   unchanged.
+
+Bug fixes:
+
+- :py:func:`pynmrstar.utils.quote_value` returned what it had returned before for a value equal to the one given, even
+  if the two are not written the same way: after ``Decimal('1.5')``, ``Decimal('1.50')`` was written as ``1.5``, and
+  after ``0.0``, ``-0.0`` was written as ``0.0``. It also kept returning what a value was written as before
+  ``STR_CONVERSION_DICT`` was changed. It no longer remembers what it returned, so calling
+  ``quote_value.cache_clear()`` after changing ``STR_CONVERSION_DICT`` is no longer needed (and still works). Writing
+  entries, saveframes and loops was not affected.
+- :py:func:`pynmrstar.utils.quote_value` writes ``None`` as the null value ``.`` when ``STR_CONVERSION_DICT`` does not
+  say what to write for it, and does the same for a value which ``STR_CONVERSION_DICT`` converts to ``None``, as writing
+  entries, saveframes and loops already did. It wrote ``None``.
+
+3.6.3
+~~~~~
+
+Minor improvements:
+
 - ``import pynmrstar`` is about three times as fast, as ``requests`` is now only imported when needed.
 - Minor parser improvements in worst-case scenarios.
 

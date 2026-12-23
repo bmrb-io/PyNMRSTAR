@@ -87,7 +87,6 @@ def iter_entries(metabolomics: bool = False) -> Iterable['entry_mod.Entry']:
         yield entry_mod.Entry.from_database(entry)
 
 
-@functools.lru_cache(maxsize=65536, typed=True)
 def quote_value(value: Any) -> str:
     """Automatically quotes the value in the appropriate way. Don't
     quote values you send to this method or they will show up in
@@ -108,6 +107,15 @@ def quote_value(value: Any) -> str:
     """
 
     return pynmrstar_parser.quote_value(value, definitions.STR_CONVERSION_DICT)
+
+
+def _nothing_to_clear() -> None:
+    """ quote_value() used to remember what it had returned, and had to be told to forget it when
+    STR_CONVERSION_DICT changed. It no longer does, but code which clears its cache still works. """
+
+
+quote_value.cache_clear = _nothing_to_clear
+quote_value.clear_cache = _nothing_to_clear
 
 
 def validate(entry_to_validate: 'entry_mod.Entry', schema: 'Schema' = None) -> None:

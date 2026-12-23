@@ -11,12 +11,9 @@ WARNINGS:
    Attempting to use both will cause an issue since boolean True == 1 in python
    and False == 0.
 
- * You must call utils.quote_value.clear_cache() after changing the
-   STR_CONVERSION_DICT or else your changes won't take effect due to caching!
-
-   The only exception is if you set STR_CONVERSION_DICT before performing any
-   actions which would call quote_value() - which include calling __str__ or
-   format() on Entry, Saveframe, and Loop objects.
+ * A value which is None, or which STR_CONVERSION_DICT converts to None, is
+   written as the null value "." unless STR_CONVERSION_DICT says what to write
+   for None.
 """
 
 NULL_VALUES = ['', ".", "?", None]

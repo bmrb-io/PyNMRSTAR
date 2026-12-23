@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
+import decimal
+import fractions
 import os
 import subprocess
 import sys
 import unittest
 
-from pynmrstar import utils, definitions, Entry
+from pynmrstar import utils, definitions, Entry, Saveframe, Loop
 from pynmrstar._internal import _interpret_file
 
 our_path = os.path.dirname(os.path.realpath(__file__))
@@ -32,6 +34,48 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(utils.quote_value("loop_"), "noloop_")
         definitions.STR_CONVERSION_DICT = {None: "."}
         utils.quote_value.cache_clear()
+
+    def test_quote_value_of_equal_values(self):
+        """Values which are equal, but not written the same way, are each written their own way."""
+
+        for values in ((decimal.Decimal('1.5'), decimal.Decimal('1.50')), (decimal.Decimal('1.50'), decimal.Decimal('1.5')),
+                       (0.0, -0.0), (1, 1.0, True, decimal.Decimal(1), decimal.Decimal('1.00')),
+                       (fractions.Fraction(1, 2), 0.5, decimal.Decimal('0.50'))):
+            for value in values:
+                self.assertEqual(utils.quote_value(value), str(value))
+
+        # A loop writes them as quote_value() does
+        test_loop = Loop.from_scratch('_Test')
+        test_loop.add_tag(['a', 'b'])
+        test_loop.add_data([[decimal.Decimal('1.5'), -0.0], [decimal.Decimal('1.50'), 0.0]])
+        self.assertEqual(str(test_loop), "\n   loop_\n      _Test.a\n      _Test.b\n\n"
+                                         "     1.5    -0.0   \n     1.50   0.0    \n\n   stop_\n")
+
+    def test_quote_value_follows_the_conversion_dictionary(self):
+        """A change to STR_CONVERSION_DICT takes effect at once, and None is a null value unless it says otherwise."""
+
+        original = definitions.STR_CONVERSION_DICT
+        test_loop = Loop.from_scratch('_Test')
+        test_loop.add_tag(['a', 'b', 'c'])
+        test_loop.add_data([[None, 'b', True]])
+        try:
+            self.assertEqual(utils.quote_value(True), "True")
+            self.assertEqual(utils.quote_value('b'), "b")
+            for conversions, expected in (({None: '.', True: 'yes'}, ['.', 'b', 'yes']),
+                                          ({}, ['.', 'b', 'True']),
+                                          ({'b': None}, ['.', '.', 'True']),
+                                          ({None: '?', 'b': None}, ['?', '.', 'True']),
+                                          ({None: 'null value'}, ["'null value'", 'b', 'True'])):
+                definitions.STR_CONVERSION_DICT = conversions
+                self.assertEqual([utils.quote_value(value) for value in test_loop.data[0]], expected)
+                # Loops and saveframes write values the same way
+                self.assertEqual(str(test_loop).split('\n')[6].split(), ' '.join(expected).split())
+                test_saveframe = Saveframe.from_scratch('test', '_Test')
+                for tag, value in zip(test_loop.tags, test_loop.data[0]):
+                    test_saveframe.add_tag(tag, value)
+                self.assertEqual([line.split(None, 1)[1] for line in str(test_saveframe).split('\n')[1:4]], expected)
+        finally:
+            definitions.STR_CONVERSION_DICT = original
 
     def test__format_category(self):
         self.assertEqual(utils.format_category("test"), "_test")

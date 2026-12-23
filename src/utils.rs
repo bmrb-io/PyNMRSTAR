@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use memchr::{memchr2_iter, memchr_iter};
 use std::borrow::Cow;
 
@@ -127,8 +128,9 @@ pub fn quote_value(orig: &Bound<PyAny>, str_conversion_dict: Option<&Bound<'_, P
         std::borrow::Cow::Borrowed(orig)
     };
 
-    // Convert to string
-    let str_obj = converted.str()?;
+    // Convert to string. A value which is (or was converted to) None is a null value, as it is
+    //  when the formatters in accelerators.rs write it.
+    let str_obj = if converted.is_none() { intern!(orig.py(), ".").clone() } else { converted.str()? };
     let s = str_obj.to_str()?;
 
     // Don't allow empty string
