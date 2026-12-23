@@ -171,7 +171,7 @@ fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     (stop, newline, unusual)
 }
 
-#[cfg(all(target_arch = "aarch64", not(pynmrstar_portable)))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", not(pynmrstar_portable)))]
 #[inline(always)]
 fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
     use std::arch::aarch64::*;
@@ -213,7 +213,10 @@ fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
 
 #[cfg(any(
     pynmrstar_portable,
-    not(any(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"), target_arch = "aarch64"))
+    not(any(
+        all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+        all(target_arch = "aarch64", target_endian = "little")
+    ))
 ))]
 #[inline(always)]
 fn classify(block: &[u8; WINDOW]) -> (u64, u64, u64) {
