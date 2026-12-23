@@ -8,6 +8,7 @@ import unittest
 
 from pynmrstar import utils, definitions, Entry, Saveframe, Loop
 from pynmrstar._internal import _interpret_file
+from pynmrstar.exceptions import InvalidStateError
 
 our_path = os.path.dirname(os.path.realpath(__file__))
 database_entry = Entry.from_database(15000)
@@ -86,6 +87,41 @@ class TestUtils(unittest.TestCase):
                 for tag, value in zip(test_loop.tags, test_loop.data[0]):
                     test_saveframe.add_tag(tag, value)
                 self.assertEqual([line.split(None, 1)[1] for line in str(test_saveframe).split('\n')[1:4]], expected)
+        finally:
+            definitions.STR_CONVERSION_DICT = original
+
+    def test_empty_string_error_suggests_a_null_value(self):
+        """Writing an empty string raises an error which says how to have it written as a null value, and
+        doing what it says has it treated as one everywhere."""
+
+        test_saveframe = Saveframe.from_scratch('test', '_Entry')
+        test_saveframe.add_tag('Sf_category', 'entry_information')
+        test_saveframe.add_tag('NMR_STAR_version', '')
+        test_loop = Loop.from_scratch('_Test')
+        test_loop.add_tag(['a', 'b'])
+        test_loop.data = [['1', ''], ['', None]]
+        suggested = "pynmrstar.definitions.STR_CONVERSION_DICT[''] = '.'"
+        for written in (test_saveframe, test_loop):
+            with self.assertRaises(InvalidStateError) as raised:
+                str(written)
+            self.assertIn(suggested, str(raised.exception))
+        test_saveframe.add_loop(test_loop)
+
+        original = definitions.STR_CONVERSION_DICT
+        try:
+            definitions.STR_CONVERSION_DICT = {None: '.', '': '.'}
+            self.assertEqual(test_saveframe.format(show_comments=False).split('\n')[2].split(),
+                             ['_Entry.NMR_STAR_version', '.'])
+            self.assertEqual([line.split() for line in str(test_loop).split('\n')[5:7]], [['1', '.'], ['.', '.']])
+            self.assertEqual(utils.quote_value(''), '.')
+            # It is a null value when compared, and not the text "None"
+            other = Saveframe.from_scratch('test', '_Entry')
+            other.add_tag('Sf_category', 'entry_information')
+            other.add_tag('NMR_STAR_version', 'None')
+            self.assertNotEqual(test_saveframe.compare(other), [])
+            other['NMR_STAR_version'] = None
+            other.add_loop(test_loop)
+            self.assertEqual(test_saveframe.compare(other), [])
         finally:
             definitions.STR_CONVERSION_DICT = original
 

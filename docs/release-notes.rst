@@ -22,6 +22,10 @@ Bug fixes:
   if the two are not written the same way: after ``Decimal('1.5')``, ``Decimal('1.50')`` was written as ``1.5``, and
   after ``0.0``, ``-0.0`` was written as ``0.0``. It also kept returning what a value was written as before
   ``STR_CONVERSION_DICT`` was changed. Writing entries, saveframes and loops was not affected.
+- The error raised when a value to be written is an empty string suggested setting ``STR_CONVERSION_DICT[''] = None``.
+  It now suggests ``STR_CONVERSION_DICT[''] = '.'``. Either writes the empty string as the null value ``.``, but with
+  ``None``, :py:func:`pynmrstar.utils.quote_value` returns ``None`` for it, and validating and comparing treat it as
+  the text ``None`` rather than as a null value. If you set it to ``None``, what is written does not change.
 
 Deprecations:
 

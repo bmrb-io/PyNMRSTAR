@@ -286,7 +286,7 @@ fn write_saveframe_start<'py>(
         let string_val = string_val.to_str()?;
         if string_val.is_empty() {
             return Err(PyValueError::new_err(format!(
-                "Cannot generate NMR-STAR for entry, as empty strings are not valid tag values in NMR-STAR. Please either replace the empty strings with None objects, or set pynmrstar.definitions.STR_CONVERSION_DICT[''] = None. Saveframe: {} Tag: {}",
+                "Cannot generate NMR-STAR for entry, as empty strings are not valid tag values in NMR-STAR. Please either replace the empty strings with None objects, or set pynmrstar.definitions.STR_CONVERSION_DICT[''] = '.' to have them written as null values. Saveframe: {} Tag: {}",
                 name, tag_name
             )));
         }
@@ -668,7 +668,7 @@ impl Measured {
     fn add_quoted(&mut self, row_idx: usize, col_idx: usize, s: &str, category: &str) -> PyResult<()> {
         if s.is_empty() {
             return Err(PyValueError::new_err(format!(
-                "Cannot generate NMR-STAR for entry, as empty strings are not valid tag values in NMR-STAR. Please either replace the empty strings with None objects, or set pynmrstar.definitions.STR_CONVERSION_DICT[''] = None.\nLoop: {} Row: {} Column: {}",
+                "Cannot generate NMR-STAR for entry, as empty strings are not valid tag values in NMR-STAR. Please either replace the empty strings with None objects, or set pynmrstar.definitions.STR_CONVERSION_DICT[''] = '.' to have them written as null values.\nLoop: {} Row: {} Column: {}",
                 category, row_idx, col_idx
             )));
         }
