@@ -1,6 +1,49 @@
 Release notes
 =============
 
+3.6.3
+~~~~~
+
+Minor improvements:
+
+- ``import pynmrstar`` is about three times as fast, as ``requests`` is now only imported when needed.
+- Minor parser improvements in worst-case scenarios.
+
+Bug fixes:
+
+- Fixes to :py:meth:`pynmrstar.Entry.normalize`, which could change what a reference is to. Entries whose saveframes and
+  rows are already numbered 1, 2, 3, ... with nothing missing were only affected by the labels problem.
+
+  Since 3.6.0:
+
+  - ``_Assembly_segment_description.Assembly_segment_ID`` follows the segment it names, rather than being numbered
+    1, 2, 3, ...
+  - Saveframes with whitespace in their name, which can't be written, are renamed along with the references to them. Only
+    the references were changed, so they no longer matched.
+  - It is up to nine times as fast.
+
+  In all versions:
+
+  - References to a row which is renumbered are now updated when they give only its number, as most do. For example,
+    removing the first of three experiments renumbered the others, but left ``_Chem_shift_experiment.Experiment_ID`` as
+    it was, and so naming the wrong experiment. (Experiments have only been renumbered since 3.6.0, but this affected
+    other loops before then, such as ``_Entity_assembly``.) If a reference could be to more than one row, or is to a row
+    which isn't there and another row would get its number, the rows keep the numbers they have.
+  - If there is a reference to a saveframe which isn't there, and another saveframe would get its number, the saveframes
+    in that category keep the numbers they have and a warning is logged. Removing the first of two entities but not its
+    chemical shifts used to make them the other entity's.
+  - Blank references to a saveframe stay blank. Those which the dictionary requires a value for were pointed at the last
+    saveframe which had no ID. In 3.6.2 this included ``_Entity_assembly`` rows with a label for a ``chem_comp``.
+  - The rows of a saveframe with no ID, or with the same ID as another, are given their own saveframe's new ID rather than
+    another's. If the rows of a saveframe with no ID agree on what it was, references to that number follow it.
+  - Where a loop has several labels for the same kind of saveframe, each sets its own ID. All of the IDs of an ``_Angle``
+    or ``_Torsion_angle`` were set from its last label, and either of the citations in ``_Chem_shift_ref`` was used for
+    both. A label whose own ID tag is missing no longer sets a different one.
+  - Rows with an ``Ordinal`` are sorted by number even if one of them is blank. They were sorted as text, putting 10
+    before 2 (and since 3.6.0, then renumbered in that order), or raised a ``TypeError`` if the blank was ``None``.
+  - A saveframe with no ID tag is sorted after one with a blank ID, so normalizing again doesn't renumber them.
+  - A ``chem_comp`` with no ID tag no longer raises an ``IndexError``, and one with a blank ID doesn't blank its rows'.
+
 3.6.2
 ~~~~~
 

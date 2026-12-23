@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import time
 import unittest
 
+import pynmrstar
 from pynmrstar import Entry, Saveframe, Loop
 from pynmrstar.exceptions import ParsingError
 
@@ -311,3 +316,61 @@ save_
         with self.assertRaises(ParsingError) as caught:
             Entry.from_string(star)
         self.assertEqual(caught.exception.line_number, 9)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'needs /proc and RLIMIT_AS')
+    def test_loop_with_many_tags_and_little_data(self):
+        """The parser reserves room for a loop's data from its number of tags. That must be
+        bounded by the size of the file: a loop with many tags and one value must not reserve
+        hundreds of times more memory than the file holds. Rust aborts the whole process when
+        such an allocation fails, so this is parsed in a child with its address space capped."""
+
+        # 200,000 tags is about 2.4 MB of input, for which 100 rows of 16 byte values each
+        #  would reserve 320 MB. The cap leaves 150 MB beyond what the child already uses.
+        child = (
+            "import resource\n"
+            "from pynmrstar import Entry\n"
+            "star = 'data_1 save_a loop_ ' + ' '.join(f'_a.b{i}' for i in range(200000)) + ' 1 stop_ save_'\n"
+            "status = dict(line.split(':', 1) for line in open('/proc/self/status'))\n"
+            "in_use = int(status['VmSize'].split()[0]) * 1024\n"
+            "resource.setrlimit(resource.RLIMIT_AS, (in_use + 150 * 1024 * 1024, resource.RLIM_INFINITY))\n"
+            "try:\n"
+            "    Entry.from_string(star)\n"
+            "except Exception as error:\n"
+            "    print(type(error).__name__)\n"
+        )
+        package_parent = os.path.dirname(os.path.dirname(os.path.abspath(pynmrstar.__file__)))
+        result = subprocess.run([sys.executable, '-c', child], cwd=package_parent,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # One value for 200,000 tags is not a whole row
+        self.assertEqual(result.stdout.strip(), 'ParsingError')
+
+    def test_duplicate_loop_categories(self):
+        """Loops are added to their saveframe without Saveframe.add_loop(), so check that its
+        duplicate category check still applies: case-insensitively, within one saveframe."""
+
+        with self.assertRaisesRegex(ParsingError, "two loops with the same category.*'_a'"):
+            Entry.from_string('data_x save_s _S.Sf_category s loop_ _A.a 1 stop_ loop_ _a.b 2 stop_ save_')
+        with self.assertRaisesRegex(ParsingError, "two loops with the same category.*'_äb'"):
+            Entry.from_string('data_x save_s _S.Sf_category s loop_ _ÄB.a 1 stop_ loop_ _äb.b 2 stop_ save_')
+
+        # The same category in different saveframes is fine
+        entry = Entry.from_string('data_x save_s _S.Sf_category s loop_ _A.a 1 stop_ save_ '
+                                  'save_t _S.Sf_category t loop_ _A.a 1 stop_ save_')
+        self.assertEqual([[loop.category for loop in frame] for frame in entry], [['_A'], ['_A']])
+
+        # As are several loops without tags, which have no category
+        with self.assertLogs('pynmrstar', level='WARNING'):
+            entry = Entry.from_string('data_x save_s _S.Sf_category s loop_ stop_ loop_ stop_ save_')
+        self.assertEqual([loop.category for loop in entry[0]], [None, None])
+
+    def test_many_loops_in_one_saveframe(self):
+        """Adding a loop must not take time proportional to the loops already in the saveframe.
+        Through Saveframe.add_loop() these 20,000 loops took about 47 seconds; now well under one."""
+
+        loops = '\n'.join(f'loop_ _T{i}.a _T{i}.b\n1 2\nstop_' for i in range(20000))
+        start = time.perf_counter()
+        entry = Entry.from_string(f'data_x save_s _S.Sf_category s\n{loops}\nsave_\n')
+        self.assertLess(time.perf_counter() - start, 10)
+        self.assertEqual(len(entry[0].loops), 20000)
+        self.assertEqual(entry[0].loops[-1].category, '_T19999')
