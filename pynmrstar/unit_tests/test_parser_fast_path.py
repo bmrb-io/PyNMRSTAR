@@ -98,6 +98,68 @@ class TestParserFastPath(unittest.TestCase):
         with self.assertRaises(ParsingError):
             Entry.from_string("data_1 save_a _A.b 1 save_ save_b _B.b 1 save_ save_a _C.b 1 save_")
 
+    def test_duplicate_loop_categories(self):
+        with self.assertRaises(ParsingError):
+            Entry.from_string("data_1 save_a _A.b 1 loop_ _L.x 1 stop_ loop_ _l.y 2 stop_ save_")
+
+    def test_many_tags(self):
+        # Enough tags that duplicates are looked for differently than among a few
+        for count in (5, 127, 128, 129, 400):
+            sf_tags = " ".join(f"_A.tag_{i} {i}" for i in range(count))
+            loop_tags = " ".join(f"_L.tag_{i}" for i in range(count))
+            values = " ".join(str(i) for i in range(count * 2))
+            entry = self.assert_same_as_api(f"data_1 save_a {sf_tags} loop_ {loop_tags} {values} stop_ save_")
+            self.assertEqual(len(entry['a'].tags), count)
+            self.assertEqual(entry['a']['_L'].data, [[str(i) for i in range(count)],
+                                                     [str(i) for i in range(count, count * 2)]])
+            # The last tag is a duplicate of an earlier one, but for its case
+            for duplicate in (0, count // 2, count - 1):
+                with self.subTest(count=count, duplicate=duplicate):
+                    self.assertRaises(ParsingError, Entry.from_string,
+                                      f"data_1 save_a {sf_tags} _A.TAG_{duplicate} x save_")
+                    self.assertRaises(ParsingError, Entry.from_string,
+                                      f"data_1 save_a _A.b 1 loop_ {loop_tags} _L.TAG_{duplicate} {values} stop_ save_")
+
+    def test_objects_are_those_from_scratch_creates(self):
+        # The parser creates its saveframes and loops without calling __init__()
+        self.assertEqual(vars(Saveframe._for_parser('name', 'the source')),
+                         vars(Saveframe.from_scratch('name', source='the source')))
+        self.assertEqual(vars(Loop._for_parser('the source')), vars(Loop.from_scratch(source='the source')))
+        entry = Entry.from_string("data_1 save_a _A.b 1 loop_ _L.x 1 stop_ save_")
+        self.assertEqual(list(vars(entry['a'])), list(vars(Saveframe.from_scratch('a'))))
+        self.assertEqual(list(vars(entry['a']['_L'])), list(vars(Loop.from_scratch())))
+        self.assertEqual(entry['a'].source, 'from_string()')
+        self.assertEqual(entry['a']['_L'].source, 'from_string()')
+
+    def test_values_of_every_length_at_every_position(self):
+        # Ordinary values are found many bytes at a time, so move values of each kind and length
+        #  across the boundaries they might be cut at, with every kind of whitespace between them
+        values = [('x' * length, 'x' * length) for length in (1, 2, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 130)]
+        values += [(value, value) for value in ['.', '?', '$frame', '$', 'stop', 'stop_x', 'save', 'loop_x', 'data_x',
+                                                'global', 's_', 'D', "a'b", 'a"b', 'a#b', 'a;b', 'é', 'aé',
+                                                'né' * 20]]
+        # What is written, and the value it is read as (None for a comment)
+        values += [("'quoted value'", 'quoted value'), ('"double quoted"', 'double quoted'), ("'it's'", "it's"),
+                   ("'#'", '#'), ("'_x'", '_x'), ("'loop_'", 'loop_'), ('"é é"', 'é é'),
+                   ('\n;\nmultiline\nvalue\n;\n', 'multiline\nvalue\n'), ('\n;\n;\n', ''),
+                   ('# comment\n', None),
+                   ('\n;text on the first line\nand the next\n;\n', 'text on the first line\nand the next\n')]
+        expected = [value for _, value in values if value is not None]
+
+        separators = [' ', '\n', '\t', '\x0b', '  ', ' \n ', '\n\n\n']
+        for padding in range(0, 70):
+            for separator in separators[padding % 3::3]:
+                text = (f"data_1 save_a _A.b 1 loop_ _L.v {' ' * padding}"
+                        + (separator + ' ').join(written for written, _ in values) + f"{separator} stop_ save_")
+                with self.subTest(padding=padding, separator=separator):
+                    loop = Entry.from_string(text)['a']['_L']
+                    self.assertEqual([row[0] for row in loop.data], expected)
+                    # The line a token is on is still known when it is the one in error
+                    lines = text[:text.index('stop_ save_')].count('\n') + 1
+                    with self.assertRaises(ParsingError) as error:
+                        Entry.from_string(text.replace('stop_ save_', 'loop_ stop_ save_'))
+                    self.assertEqual(error.exception.line_number, lines)
+
 
 if __name__ == '__main__':
     unittest.main()

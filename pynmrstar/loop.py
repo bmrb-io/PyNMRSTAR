@@ -315,6 +315,22 @@ class Loop(object):
         return ret
 
     @classmethod
+    def _for_parser(cls, source: str) -> 'Loop':
+        """ Returns the loop which from_scratch(source=source) creates, without what creating it through
+        __init__() costs: the parser (src/parser.rs) creates every loop of a file with this. It then sets
+        _category and _tags itself when the loop's tags need none of the handling of add_tag(), and data when
+        the values need no converting. Keep it in step with __init__(), and the parser with the category setter
+        and add_tag(). """
+
+        loop = cls.__new__(cls)
+        loop._tags = []
+        loop._lc_tags_cache = None
+        loop.data = []
+        loop._category = None
+        loop.source = source
+        return loop
+
+    @classmethod
     def from_scratch(cls,
                      category: str = None,
                      source: str = "from_scratch()"):

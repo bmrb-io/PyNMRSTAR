@@ -340,6 +340,22 @@ class Saveframe(object):
         return {x[0].lower(): x[1] for x in self._tags}
 
     @classmethod
+    def _for_parser(cls, sf_name: str, source: str) -> 'Saveframe':
+        """ Returns the saveframe which from_scratch(sf_name, source=source) creates, without what creating
+        it through __init__() costs: the parser (src/parser.rs) creates every saveframe of a file with this.
+        Keep it in step with __init__(). """
+
+        saveframe = cls.__new__(cls)
+        saveframe._tags = []
+        saveframe._lc_tags_cache = None
+        saveframe._loops = []
+        saveframe._name = sf_name
+        saveframe.source = source
+        saveframe._category = None
+        saveframe.tag_prefix = None
+        return saveframe
+
+    @classmethod
     def from_scratch(cls,
                      sf_name: str,
                      tag_prefix: str = None,

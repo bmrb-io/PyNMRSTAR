@@ -709,6 +709,75 @@ impl Drop for LoopRows {
     }
 }
 
+/// A set of names - of tags, which split_simple_tag() accepted - compared as Python compares
+/// their str.lower(): as these are ASCII, without regard to the case of their letters.
+///
+/// A saveframe or loop has few enough tags that looking through a hash of each is quicker than
+/// a hash table, which is only built for one with a great many.
+struct NameSet {
+    /// A hash of each name, and where the name is in the data
+    hashes: Vec<u64>,
+    spans: Vec<(usize, usize)>,
+    /// The names in lowercase, once there are more than LINEAR_MAX
+    table: HashSet<Vec<u8>>,
+}
+
+impl NameSet {
+    const LINEAR_MAX: usize = 128;
+
+    fn new() -> Self {
+        NameSet { hashes: Vec::new(), spans: Vec::new(), table: HashSet::new() }
+    }
+
+    fn clear(&mut self) {
+        self.hashes.clear();
+        self.spans.clear();
+        self.table.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// A hash which names differing only in the case of their letters share
+    fn hash(name: &[u8]) -> u64 {
+        // Setting this bit turns an uppercase letter into its lowercase
+        const LOWER: u64 = 0x2020_2020_2020_2020;
+        let mut hash = name.len() as u64;
+        let mut chunks = name.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap()) | LOWER;
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        let mut last = [0u8; 8];
+        last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        (hash.rotate_left(5) ^ (u64::from_le_bytes(last) | LOWER)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// Add the name `data[start..end]`. Returns false, without adding it, if the set has it.
+    fn insert(&mut self, data: &[u8], start: usize, end: usize) -> bool {
+        let name = &data[start..end];
+        if self.spans.len() < Self::LINEAR_MAX {
+            let hash = Self::hash(name);
+            for (other_hash, &(other_start, other_end)) in self.hashes.iter().zip(&self.spans) {
+                if *other_hash == hash && data[other_start..other_end].eq_ignore_ascii_case(name) {
+                    return false;
+                }
+            }
+            self.hashes.push(hash);
+        } else {
+            if self.table.is_empty() {
+                self.table.extend(self.spans.iter().map(|&(start, end)| data[start..end].to_ascii_lowercase()));
+            }
+            if !self.table.insert(name.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        self.spans.push((start, end));
+        true
+    }
+}
+
 struct ParserContext<'a> {
     tokenizer: TokenizerState<'a>,
     line_number: usize,
@@ -723,13 +792,13 @@ struct ParserContext<'a> {
     /// The text of the tokens which had to be changed, which TokenValues can refer to
     rewritten: String,
     in_loop: bool,
-    _source: String,
     raise_parse_warnings: bool,
     _convert_data_types: bool,
     _schema: Option<Py<PyAny>>,
-    saveframe_class: Py<PyAny>,
-    loop_class: Py<PyAny>,
-    source_dict: Py<PyAny>,
+    /// Saveframe._for_parser and Loop._for_parser, which create the objects to read into
+    new_saveframe: Py<PyAny>,
+    new_loop: Py<PyAny>,
+    source: Py<PyString>,
     add_tags_kwargs: Py<PyAny>,
     add_data_kwargs: Py<PyAny>,
     current_loop_tags_len: usize,
@@ -747,7 +816,9 @@ struct ParserContext<'a> {
     sf_fast_path: bool,
     sf_name: String,
     sf_tag_prefix: Option<String>,
-    sf_tags_lc: HashSet<String>,
+    sf_tags: NameSet,
+    // The tags of the loop being read
+    loop_tags: NameSet,
     // The lowercased categories of the current saveframe's loops, for the duplicate check
     //  Saveframe.add_loop() would make. Its check builds Saveframe.loop_dict, a dictionary of
     //  every loop in the saveframe - O(n^2) over a saveframe with many loops.
@@ -760,13 +831,12 @@ impl<'a> ParserContext<'a> {
            convert_data_types: bool, schema: Option<Py<PyAny>>, tokenizer: TokenizerState<'a>) -> PyResult<Self> {
         // Cache module/class lookups at initialization
         let saveframe_mod = py.import("pynmrstar.saveframe")?;
-        let saveframe_class = saveframe_mod.getattr("Saveframe")?.into();
+        let new_saveframe = saveframe_mod.getattr("Saveframe")?.getattr("_for_parser")?.into();
 
         let loop_mod = py.import("pynmrstar.loop")?;
-        let loop_class = loop_mod.getattr("Loop")?.into();
+        let new_loop = loop_mod.getattr("Loop")?.getattr("_for_parser")?.into();
 
         // Pre-create reusable dictionaries for kwargs
-        let source_dict = [("source", source.as_str())].into_py_dict(py)?.into();
 
         let add_tags_kwargs = if let Some(schema) = &schema {
             [
@@ -821,7 +891,8 @@ impl<'a> ParserContext<'a> {
             sf_fast_path: false,
             sf_name: String::new(),
             sf_tag_prefix: None,
-            sf_tags_lc: HashSet::new(),
+            sf_tags: NameSet::new(),
+            loop_tags: NameSet::new(),
             sf_loop_categories: HashSet::new(),
             string_cache: StringCache::new(tokenizer.full_data.len()),
             tokenizer,
@@ -835,13 +906,12 @@ impl<'a> ParserContext<'a> {
             rows: LoopRows::new(),
             rewritten: String::new(),
             in_loop: false,
-            _source: source,
+            source: PyString::new(py, &source).unbind(),
             raise_parse_warnings,
             _convert_data_types: convert_data_types,
             _schema: schema,
-            saveframe_class,
-            loop_class,
-            source_dict,
+            new_saveframe,
+            new_loop,
             add_tags_kwargs,
             add_data_kwargs,
             current_loop_tags_len: 0,
@@ -1050,16 +1120,11 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             return Err(ctx.raise_error("The save_ keyword may not be quoted or semicolon-delimited."));
         }
 
-        // Create new saveframe using cached class
-        let saveframe_name = &token[5..];
-        let saveframe = ctx.saveframe_class.bind(py).call_method(
-            "from_scratch",
-            (saveframe_name,),
-            Some(ctx.source_dict.bind(py).cast()?)
-        )?;
+        // Create the saveframe, as Saveframe.from_scratch() would
+        let name = token[5..].to_string();
+        let saveframe = ctx.new_saveframe.bind(py).call1((name.as_str(), ctx.source.bind(py)))?;
 
         // Equivalent to Entry.add_saveframe(), with the duplicate name check done in O(1)
-        let name: String = saveframe.getattr("name")?.extract()?;
         if ctx.saveframe_names.contains(&name) {
             return Err(PyValueError::new_err(format!(
                 "Cannot add a saveframe with name '{}' since a saveframe with that name already exists in the entry.",
@@ -1074,7 +1139,7 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
         ctx.sf_fast_path = !ctx._convert_data_types && ctx.null_tag_names.is_some();
         ctx.sf_name = name;
         ctx.sf_tag_prefix = None;
-        ctx.sf_tags_lc.clear();
+        ctx.sf_tags.clear();
         ctx.sf_loop_categories.clear();
 
         // Parse saveframe body
@@ -1090,12 +1155,23 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 /// with '_', exactly one '.', and a tag name which is not null-equivalent. Returns the position
 /// of the '.'.
 fn split_simple_tag(tag: &str, null_tag_names: &[String]) -> Option<usize> {
-    if !tag.starts_with('_') || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+    let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'_') {
         return None;
     }
-    let dot = tag.find('.')?;
+    let (mut printable, mut dots, mut dot) = (true, 0usize, 0usize);
+    for (index, &byte) in bytes.iter().enumerate() {
+        printable &= (0x21..=0x7E).contains(&byte);
+        if byte == b'.' {
+            dots += 1;
+            dot = index;
+        }
+    }
+    if !printable || dots != 1 {
+        return None;
+    }
     let name = &tag[dot + 1..];
-    if name.is_empty() || name.contains('.') || null_tag_names.iter().any(|null| null == name) {
+    if name.is_empty() || null_tag_names.iter().any(|null| null == name) {
         return None;
     }
     Some(dot)
@@ -1106,38 +1182,40 @@ fn split_simple_tag(tag: &str, null_tag_names: &[String]) -> Option<usize> {
 /// category and no duplicates. The result is the same: the category is set from the first tag,
 /// and the tag names are stored without it.
 ///
-/// Returns false, having changed nothing, if any tag needs the full handling of Loop.add_tag() -
-/// which includes every tag it would reject, so errors are always raised by Python.
-fn add_loop_tags_fast(py: Python, ctx: &ParserContext, loop_obj: &Py<PyAny>, tags: &[(TokenValue, usize)]) -> PyResult<bool> {
-    let Some(null_tag_names) = &ctx.null_tag_names else { return Ok(false) };
-    let full_data = &ctx.tokenizer.full_data;
+/// Returns where the category is in the data. Returns None, having changed nothing, if any tag
+/// needs the full handling of Loop.add_tag() - which includes every tag it would reject, so
+/// errors are always raised by Python.
+fn add_loop_tags_fast(py: Python, ctx: &mut ParserContext, tags: &[(TokenValue, usize)]) -> PyResult<Option<(usize, usize)>> {
+    let ParserContext { tokenizer, null_tag_names, loop_tags, string_cache, current_loop, .. } = ctx;
+    let Some(null_tag_names) = null_tag_names else { return Ok(None) };
+    let data: &str = &tokenizer.full_data;
 
-    let mut category: Option<&str> = None;
-    let mut names: Vec<&str> = Vec::with_capacity(tags.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(tags.len());
+    let mut category: Option<(usize, usize)> = None;
+    loop_tags.clear();
     for (tag, _) in tags {
         if tag.is_rewritten() {
-            return Ok(false);
+            return Ok(None);
         }
-        let tag = tag.as_str(full_data, "");
-        let Some(dot) = split_simple_tag(tag, null_tag_names) else { return Ok(false) };
-        let (tag_category, name) = (&tag[..dot], &tag[dot + 1..]);
+        let Some(dot) = split_simple_tag(tag.as_str(data, ""), null_tag_names) else { return Ok(None) };
+        let tag_category = (tag.start, tag.start + dot);
         match category {
             None => category = Some(tag_category),
-            Some(c) if !c.eq_ignore_ascii_case(tag_category) => return Ok(false),
+            Some((start, end)) if !data[start..end].eq_ignore_ascii_case(&data[tag_category.0..tag_category.1]) => return Ok(None),
             _ => {}
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Ok(false);
+        if !loop_tags.insert(data.as_bytes(), tag.start + dot + 1, tag.end) {
+            return Ok(None);
         }
-        names.push(name);
     }
+    let Some((start, end)) = category else { return Ok(None) };
 
-    let loop_obj = loop_obj.bind(py);
-    loop_obj.setattr(intern!(py, "category"), category)?;
-    loop_obj.setattr(intern!(py, "_tags"), PyList::new(py, names)?)?;
+    // The category is one its setter would accept, so it is stored as the setter would store it
+    let loop_obj = current_loop.as_ref().unwrap().bind(py);
+    let names = PyList::new(py, loop_tags.spans.iter().map(|&(start, end)| string_cache.get(py, &data[start..end])))?;
+    loop_obj.setattr(intern!(py, "_category"), &data[start..end])?;
+    loop_obj.setattr(intern!(py, "_tags"), names)?;
     loop_obj.setattr(intern!(py, "_lc_tags_cache"), py.None())?;
-    Ok(true)
+    Ok(category)
 }
 
 /// Add a batch of tags to the current saveframe directly, rather than through
@@ -1150,18 +1228,21 @@ fn add_loop_tags_fast(py: Python, ctx: &ParserContext, loop_obj: &Py<PyAny>, tag
 /// Saveframe.add_tag() - which includes every tag it would reject or warn about, so those are
 /// always handled by Python. The rest of the saveframe's tags then go through Python as well.
 fn add_saveframe_tags_fast(py: Python, ctx: &mut ParserContext, pending: &[(TokenValue, TokenValue, usize)]) -> PyResult<bool> {
-    if !ctx.sf_fast_path {
+    let ParserContext {
+        tokenizer, rewritten, string_cache, null_tag_names, current_saveframe,
+        sf_fast_path, sf_name, sf_tag_prefix, sf_tags, ..
+    } = ctx;
+    if !*sf_fast_path {
         return Ok(false);
     }
-    let full_data = &ctx.tokenizer.full_data;
-    let rewritten = &ctx.rewritten;
-    let cache = &mut ctx.string_cache;
-    let null_tag_names = ctx.null_tag_names.as_deref().unwrap_or(&[]);
+    let data: &str = &tokenizer.full_data;
+    let rewritten: &str = rewritten;
+    let null_tag_names = null_tag_names.as_deref().unwrap_or(&[]);
 
-    // Check every tag before changing anything
-    let mut prefix: Option<&str> = ctx.sf_tag_prefix.as_deref();
-    let mut names: Vec<&str> = Vec::with_capacity(pending.len());
-    let mut lc_names: Vec<String> = Vec::with_capacity(pending.len());
+    // Check every tag before changing anything but the set of names, which is not used
+    //  again for this saveframe if any tag is not accepted
+    let first_name = sf_tags.len();
+    let mut prefix: Option<&str> = sf_tag_prefix.as_deref();
     let mut category_value: Option<TokenValue> = None;
     let mut accepted = true;
     for (tag, value, _) in pending {
@@ -1169,52 +1250,49 @@ fn add_saveframe_tags_fast(py: Python, ctx: &mut ParserContext, pending: &[(Toke
             accepted = false;
             break;
         }
-        let tag = tag.as_str(full_data, rewritten);
-        let Some(dot) = split_simple_tag(tag, null_tag_names) else { accepted = false; break };
-        let (tag_prefix, name) = (&tag[..dot], &tag[dot + 1..]);
+        let text = tag.as_str(data, rewritten);
+        let Some(dot) = split_simple_tag(text, null_tag_names) else { accepted = false; break };
+        let (tag_prefix, name) = (&text[..dot], &text[dot + 1..]);
         match prefix {
             None => prefix = Some(tag_prefix),
             Some(p) if p != tag_prefix => { accepted = false; break }
             _ => {}
         }
-        let lc_name = name.to_ascii_lowercase();
-        if ctx.sf_tags_lc.contains(&lc_name) || lc_names.contains(&lc_name) {
+        if !sf_tags.insert(data.as_bytes(), tag.start + dot + 1, tag.end) {
             accepted = false;
             break;
         }
-        if lc_name == "sf_framecode" && value.as_str(full_data, rewritten) != ctx.sf_name.as_str() {
+        if name.eq_ignore_ascii_case("sf_framecode") && value.as_str(data, rewritten) != sf_name.as_str() {
             accepted = false;
             break;
         }
-        if lc_name == "sf_category" {
+        if name.eq_ignore_ascii_case("sf_category") {
             category_value = Some(*value);
         }
-        names.push(name);
-        lc_names.push(lc_name);
     }
     if !accepted {
-        ctx.sf_fast_path = false;
+        *sf_fast_path = false;
         return Ok(false);
     }
 
-    let saveframe = ctx.current_saveframe.as_ref().unwrap().bind(py);
-    let new_prefix = if ctx.sf_tag_prefix.is_none() { prefix.map(str::to_string) } else { None };
+    let saveframe = current_saveframe.as_ref().unwrap().bind(py);
+    let new_prefix = if sf_tag_prefix.is_none() { prefix.map(str::to_string) } else { None };
     if let Some(new_prefix) = &new_prefix {
         saveframe.setattr(intern!(py, "tag_prefix"), new_prefix)?;
     }
     let saveframe_tags = saveframe.getattr(intern!(py, "_tags"))?.cast_into::<PyList>()?;
-    for (name, (_, value, _)) in names.iter().zip(pending) {
-        saveframe_tags.append(PyList::new(py, [PyString::new(py, name), value.to_py(py, full_data, rewritten, cache)])?)?;
+    for (&(start, end), (_, value, _)) in sf_tags.spans[first_name..].iter().zip(pending) {
+        let name = string_cache.get(py, &data[start..end]);
+        saveframe_tags.append(PyList::new(py, [name, value.to_py(py, data, rewritten, string_cache)])?)?;
     }
     if let Some(value) = category_value {
-        saveframe.setattr(intern!(py, "_category"), value.to_py(py, full_data, rewritten, cache))?;
+        saveframe.setattr(intern!(py, "_category"), value.to_py(py, data, rewritten, string_cache))?;
     }
     saveframe.setattr(intern!(py, "_lc_tags_cache"), py.None())?;
 
     if new_prefix.is_some() {
-        ctx.sf_tag_prefix = new_prefix;
+        *sf_tag_prefix = new_prefix;
     }
-    ctx.sf_tags_lc.extend(lc_names);
     Ok(true)
 }
 
@@ -1223,8 +1301,16 @@ fn flush_saveframe_tags(py: Python, ctx: &mut ParserContext, pending: &mut Vec<(
     if pending.is_empty() {
         return Ok(());
     }
+    // The buffer is kept, to be reused for the next tags
     let tags_to_add = std::mem::take(pending);
-    if add_saveframe_tags_fast(py, ctx, &tags_to_add)? {
+    let result = add_saveframe_tags(py, ctx, &tags_to_add);
+    *pending = tags_to_add;
+    pending.clear();
+    result
+}
+
+fn add_saveframe_tags(py: Python, ctx: &mut ParserContext, tags_to_add: &[(TokenValue, TokenValue, usize)]) -> PyResult<()> {
+    if add_saveframe_tags_fast(py, ctx, tags_to_add)? {
         return Ok(());
     }
 
@@ -1260,12 +1346,8 @@ fn parse_saveframe_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 return Err(ctx.raise_error("The loop_ keyword may not be quoted or semicolon-delimited."));
             }
 
-            // Create new loop using cached class
-            let new_loop = ctx.loop_class.bind(py).call_method(
-                "from_scratch",
-                (),
-                Some(ctx.source_dict.bind(py).cast()?)
-            )?;
+            // Create the loop, as Loop.from_scratch() would
+            let new_loop = ctx.new_loop.bind(py).call1((ctx.source.bind(py),))?;
 
             ctx.current_loop = Some(new_loop.into());
             ctx.rows.start(py, 0);
@@ -1281,10 +1363,15 @@ fn parse_saveframe_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 return Err(ctx.raise_error("The save_ keyword may not be quoted or semicolon-delimited."));
             }
 
-            // Check tag_prefix is set
+            // Check tag_prefix is set. While every tag has been added by add_saveframe_tags_fast(),
+            //  it is set if there has been one.
             let saveframe = ctx.current_saveframe.as_ref().unwrap();
-            let tag_prefix = saveframe.getattr(py, "tag_prefix")?;
-            if tag_prefix.is_none(py) {
+            let has_tag_prefix = if ctx.sf_fast_path {
+                ctx.sf_tag_prefix.is_some()
+            } else {
+                !saveframe.getattr(py, intern!(py, "tag_prefix"))?.is_none(py)
+            };
+            if !has_tag_prefix {
                 let frame_name = saveframe.getattr(py, "name")?;
                 return Err(ctx.raise_error(&format!(
                     "The tag prefix was never set! Either the saveframe had no tags, you \
@@ -1386,10 +1473,11 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             tags.push((tag_value, ctx.line_number));
         } else {
             // First non-tag token, batch add all tags to loop
+            let simple_category = if tags.is_empty() { None } else { add_loop_tags_fast(py, ctx, &tags)? };
             let loop_obj = ctx.current_loop.as_ref().unwrap();
 
             // Batch add all collected tags (materialize to strings for Python)
-            if !tags.is_empty() && !add_loop_tags_fast(py, ctx, loop_obj, &tags)? {
+            if !tags.is_empty() && simple_category.is_none() {
                 let cache = &mut ctx.string_cache;
                 let materialized = PyList::new(py, tags
                     .iter()
@@ -1401,7 +1489,7 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 }
             }
 
-            add_loop_to_saveframe(py, ctx)?;
+            add_loop_to_saveframe(py, ctx, simple_category)?;
 
             let tags_len = tags.len();
             ctx.current_loop_tags_len = tags_len;
@@ -1417,19 +1505,32 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 }
 
 /// Equivalent to Saveframe.add_loop() for the current loop, with the duplicate category check
-/// done in O(1). Categories are lowercased by Python, so they match exactly as they would there.
-fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
+/// done in O(1). Categories are lowercased as Python lowercases them, so they match exactly as
+/// they would there: by Python, unless the category is one add_loop_tags_fast() set, which is
+/// ASCII, and is then given as its position in the data.
+fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext, simple_category: Option<(usize, usize)>) -> PyResult<()> {
     let loop_obj = ctx.current_loop.as_ref().unwrap().bind(py);
-    let category = loop_obj.getattr(intern!(py, "category"))?;
-    // A loop without a category is never a duplicate, as Saveframe.loop_dict leaves it out
-    if !category.is_none() {
-        let lc_category: String = category.call_method0(intern!(py, "lower"))?.extract()?;
-        if !ctx.sf_loop_categories.insert(lc_category) {
-            return Err(PyValueError::new_err(format!(
-                "You cannot have two loops with the same category in one saveframe. Category: '{}'.",
-                category.extract::<String>()?
-            )));
+    let duplicate = match simple_category {
+        Some((start, end)) => {
+            let category = &ctx.tokenizer.full_data[start..end];
+            if ctx.sf_loop_categories.insert(category.to_ascii_lowercase()) { None } else { Some(category.to_string()) }
         }
+        None => {
+            let category = loop_obj.getattr(intern!(py, "category"))?;
+            // A loop without a category is never a duplicate, as Saveframe.loop_dict leaves it out
+            if category.is_none() {
+                None
+            } else {
+                let lc_category: String = category.call_method0(intern!(py, "lower"))?.extract()?;
+                if ctx.sf_loop_categories.insert(lc_category) { None } else { Some(category.extract::<String>()?) }
+            }
+        }
+    };
+    if let Some(category) = duplicate {
+        return Err(PyValueError::new_err(format!(
+            "You cannot have two loops with the same category in one saveframe. Category: '{}'.",
+            category
+        )));
     }
     let saveframe = ctx.current_saveframe.as_ref().unwrap().bind(py);
     saveframe.getattr(intern!(py, "_loops"))?.cast_into::<PyList>()?.append(loop_obj)?;
