@@ -49,6 +49,12 @@ pub static TOKEN_START: [u8; 256] = {
     table
 };
 
+/// Whether a byte ends an ordinary token: whether it is whitespace, or is not ASCII.
+#[inline(always)]
+pub fn stops_token(byte: u8) -> bool {
+    byte == b' ' || (9..=13).contains(&byte) || byte >= 0x80
+}
+
 impl Window {
     /// A window which describes no data
     pub const fn none() -> Self {

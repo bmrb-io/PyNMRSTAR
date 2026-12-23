@@ -76,7 +76,8 @@ Entry (represents an NMR-STAR entry, e.g., BMRB entry 15000)
 | `pynmrstar/_internal.py` | File I/O, network requests, JSON serialization |
 | `src/parser.rs` | Rust parser (performance-critical) |
 | `src/scan.rs` | Finds the parser's ordinary tokens 64 bytes at a time (SSE2, NEON, or portable code) |
-| `src/accelerators.rs` | Rust formatting for loops/saveframes |
+| `src/accelerators.rs` | Rust formatting for loops, saveframes, and whole entries |
+| `src/convert.rs` | Converts loop data for `convert_data_types=True`, each distinct value of a column once |
 
 ### Rust/Python Boundary
 
@@ -84,6 +85,9 @@ The Rust code in `src/` provides:
 - `parse()` - Tokenize and parse NMR-STAR text
 - `quote_value()` - Proper quoting of values for output
 - `format_loop()` / `format_saveframe()` - Fast string formatting
+- `format_saveframes()` - Formats saveframes and their loops into one string; `Entry` and `Saveframe` use it unless
+  a saveframe or loop is of a subclass or has had `format()` or `__str__()` replaced
+- `convert_rows()` - Converts the data types of loop data
 
 Python code handles the object model, validation, and public API.
 

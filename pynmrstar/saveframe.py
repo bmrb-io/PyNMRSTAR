@@ -14,6 +14,41 @@ from pynmrstar.exceptions import InvalidStateError
 from pynmrstar.schema import Schema
 
 
+def _format_saveframes(header: str,
+                       saveframes: List[Tuple['Saveframe', str]],
+                       skip_empty_loops: bool,
+                       skip_empty_tags: bool) -> Optional[str]:
+    """ Formats saveframes, each provided along with the comment to print before it, all at once. The result
+    is the header followed by what Saveframe.format() would return for each, separated by newlines - but
+    without creating a string for each loop, and each saveframe, only to copy it into the next.
+
+    Returns None if that isn't possible: if a saveframe or loop is of a subclass or has had its format() or
+    __str__() replaced, and so may be printed differently, or if one can't be printed. The saveframes must then
+    be formatted one at a time, which calls those methods, and raises the appropriate exception. """
+
+    if (Saveframe.format, Saveframe.__str__) != _WRITERS or \
+            (loop_mod.Loop.format, loop_mod.Loop.__str__) != loop_mod._WRITERS:
+        return None
+
+    to_format = []
+    for saveframe, comment in saveframes:
+        if type(saveframe) is not Saveframe or 'format' in saveframe.__dict__ or '__str__' in saveframe.__dict__:
+            return None
+        loops = []
+        for loop in saveframe._loops:
+            if type(loop) is not loop_mod.Loop or 'format' in loop.__dict__ or '__str__' in loop.__dict__ \
+                    or (loop._category is None and loop._tags):
+                return None
+            loops.append((loop._tags, loop._category or "", loop.data))
+        to_format.append((comment, saveframe._name, saveframe.tag_prefix, saveframe._tags, loops))
+
+    try:
+        return pynmrstar_parser.format_saveframes(header, to_format, skip_empty_loops, skip_empty_tags,
+                                                  definitions.STR_CONVERSION_DICT, definitions.NULL_VALUES)
+    except Exception:
+        return None
+
+
 class Saveframe(object):
     """A saveframe object. Create using the class methods, see below."""
 
@@ -237,7 +272,8 @@ class Saveframe(object):
                      parse_into=tmp_entry,
                      source=self.source,
                      convert_data_types=kwargs.get('convert_data_types', False),
-                     raise_parse_warnings=kwargs.get('raise_parse_warnings', False))
+                     raise_parse_warnings=kwargs.get('raise_parse_warnings', False),
+                     schema=kwargs.get('schema', None))
 
         # Copy the first parsed saveframe into ourself
         if len(tmp_entry.frame_list) > 1:
@@ -524,13 +560,12 @@ class Saveframe(object):
         if self.tag_prefix is None:
             raise InvalidStateError(f"The tag prefix was never set! Error in saveframe named '{self.name}'.")
 
-        # Handle comments in Python (simple, not performance-critical)
-        comment_prefix = ""
-        if show_comments:
-            if self._category in _get_comments():
-                this_comment = _get_comments()[self._category]
-                if first_in_category or this_comment['every_flag']:
-                    comment_prefix = _get_comments()[self._category]['comment']
+        comment_prefix = self._get_comment(first_in_category) if show_comments else ""
+
+        # Format the saveframe and its loops all at once, if possible
+        result = _format_saveframes("", [(self, comment_prefix)], skip_empty_loops, skip_empty_tags)
+        if result is not None:
+            return result
 
         # Format the loops first (each loop's format() already uses Rust)
         formatted_loops = [each_loop.format(skip_empty_loops=skip_empty_loops, skip_empty_tags=skip_empty_tags)
@@ -552,6 +587,14 @@ class Saveframe(object):
         except ValueError as e:
             # Convert ValueError from Rust to InvalidStateError for consistency
             raise InvalidStateError(str(e))
+
+    def _get_comment(self, first_in_category: bool) -> str:
+        """ The standard comment to print before this saveframe, or an empty string if there isn't one. """
+
+        comment = _get_comments().get(self._category)
+        if comment is not None and (first_in_category or comment['every_flag']):
+            return comment['comment']
+        return ""
 
     def add_loop(self, loop_to_add: 'loop_mod.Loop') -> None:
         """Add a loop to the saveframe loops."""
@@ -828,6 +871,7 @@ class Saveframe(object):
 
         skip_empty_loops will omit printing loops with no tags at all. (A loop with null tags is not "empty".)
         skip_empty_tags will omit tags in the saveframe and child loops which have no non-null values.
+          (A loop with only null values is omitted entirely.)
         show_comments will show the standard comments before a saveframe."""
 
         return self.__str__(skip_empty_loops=skip_empty_loops, show_comments=show_comments,
@@ -1060,7 +1104,12 @@ class Saveframe(object):
         show_comments=False to disable the comments that are by default inserted. Ignored when writing json.
         skip_empty_loops=False to force printing loops with no tags at all (loops with null tags are still printed)
         skip_empty_tags=True will omit tags in the saveframes and loops which have no non-null values.
+          (A loop with only null values is omitted entirely.)
         format_=json to write to the file in JSON format."""
 
         write_to_file(self, file_name=file_name, format_=format_, show_comments=show_comments,
                       skip_empty_loops=skip_empty_loops, skip_empty_tags=skip_empty_tags)
+
+
+# What writes a saveframe, as defined here. If either is replaced, _format_saveframes() leaves saveframes to it.
+_WRITERS = (Saveframe.format, Saveframe.__str__)

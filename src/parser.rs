@@ -567,7 +567,69 @@ struct LoopRows {
     above_long: Vec<TokenValue>,
     /// The last value added, for error messages
     last: Option<TokenValue>,
+    /// The line the last row was read from, when rows are being read a line at a time
+    line: Line,
+    /// How many more times a line may be found not to be laid out as the one above it, before
+    /// no more are looked at. Every line which is adds to it.
+    line_attempts: usize,
+    /// The values of a line which differ from those above them, in the order of their columns
+    changed: Vec<Changed>,
+    /// The number of rows the loop must have before its lines are next compared, and how many
+    /// rows were last waited for
+    line_after: usize,
+    line_pause: usize,
 }
+
+/// A line of a loop which holds exactly one row, with only spaces around its values. The lines
+/// after it which are as long as it is nearly always have the same values in most of their
+/// columns, in the same places - software writes loops with their columns aligned - and then
+/// only the parts of a line which differ from the line above need reading. Comparing the lines
+/// a word at a time finds those without looking at the rest.
+struct Line {
+    /// Where the line starts, and its length including its newline
+    start: usize,
+    len: usize,
+    /// Where the part of the line which belongs to each column starts: at the start of the line
+    /// for the first column and at the start of its value for the others, so that a column has
+    /// its value and the spaces after it. Followed by where the newline is.
+    column_starts: Vec<usize>,
+    /// Where the value of each column ends, with its quote if it has one
+    column_ends: Vec<usize>,
+    /// The column each byte of the line belongs to
+    column_at: Vec<u32>,
+    /// Where the text of the line's last value is
+    last: (usize, usize),
+}
+
+impl Line {
+    /// Bring `column_at` up to date with `column_starts`, for columns `first` to `last` (none of
+    /// them the first column), all of which have moved: each starts within `from..to`, and did.
+    /// The columns before and after them have not moved, so the first of those starts before
+    /// `from` and the second no earlier than `to`: the bytes of `from..to` each belong to one
+    /// of the columns which moved, or to the one before them.
+    fn columns_moved(&mut self, first: usize, last: usize, from: usize, to: usize) {
+        for column in first - 1..=last {
+            let column_from = self.column_starts[column].max(from);
+            let column_to = self.column_starts[column + 1].min(to);
+            if column_from < column_to {
+                self.column_at[column_from..column_to].fill(column as u32);
+            }
+        }
+    }
+}
+
+/// A value of a line which differs from the one above it
+#[derive(Clone, Copy)]
+struct Changed {
+    column: usize,
+    /// Where the value starts and ends in the line, with its quotes if it has them
+    at: usize,
+    after: usize,
+    /// Where its text is in the data
+    start: usize,
+    end: usize,
+}
+
 
 impl LoopRows {
     /// The key of a value too long for the string cache. No token has this length in its key.
@@ -582,6 +644,11 @@ impl LoopRows {
             above: Vec::new(),
             above_long: Vec::new(),
             last: None,
+            line: Line { start: 0, len: 0, column_starts: Vec::new(), column_ends: Vec::new(), column_at: Vec::new(), last: (0, 0) },
+            line_attempts: 0,
+            changed: Vec::new(),
+            line_after: 0,
+            line_pause: 0,
         }
     }
 
@@ -594,6 +661,9 @@ impl LoopRows {
         self.above_long.clear();
         self.above_long.resize(columns, TokenValue { start: 0, end: 0 });
         self.last = None;
+        self.line_attempts = 16;
+        self.line_after = 0;
+        self.line_pause = 0;
     }
 
     /// Release the rows which were never added to a loop. Requires the thread to be attached to
@@ -690,6 +760,244 @@ impl LoopRows {
         Ok(())
     }
 
+    /// Read the rows of the lines which follow the row just completed, for as long as each is
+    /// laid out as the line above it. The last value of the row is `data[last_start..last_end]`.
+    /// Returns the number of lines read, the last of which is then `self.line`.
+    #[inline]
+    fn read_lines(&mut self, py: Python, data: &str, last_start: usize, last_end: usize, cache: &mut StringCache) -> PyResult<usize> {
+        let bytes = data.as_bytes();
+        self.line_attempts -= 1;
+        // Only spaces may follow the row on its line, and the next line must be as long
+        let mut newline = last_end;
+        while bytes.get(newline) == Some(&b' ') {
+            newline += 1;
+        }
+        if bytes.get(newline) != Some(&b'\n') {
+            return Ok(0);
+        }
+        let Some(before) = memchr::memrchr(b'\n', &bytes[..last_start]) else { return Ok(0) };
+        let start = before + 1;
+        let len = newline + 1 - start;
+        if bytes.get(newline + len) != Some(&b'\n') {
+            return Ok(0);
+        }
+
+        // The row must be all there is on the line. As the line ends with the row's last value,
+        //  it is if the line has as many values as a row has.
+        let line = &mut self.line;
+        line.column_starts.clear();
+        line.column_ends.clear();
+        line.column_at.clear();
+        let mut pos = start;
+        loop {
+            while bytes[pos] == b' ' {
+                pos += 1;
+            }
+            if pos == newline {
+                break;
+            }
+            let column = line.column_starts.len();
+            let Some((_, _, after)) = line_value(bytes, pos).filter(|_| column < self.columns) else { return Ok(0) };
+            line.column_at.resize(if column == 0 { 0 } else { pos - start }, column.wrapping_sub(1) as u32);
+            line.column_starts.push(if column == 0 { 0 } else { pos - start });
+            line.column_ends.push(after - start);
+            pos = after;
+        }
+        if line.column_starts.len() != self.columns {
+            return Ok(0);
+        }
+        line.column_at.resize(len - 1, self.columns as u32 - 1);
+        line.column_starts.push(len - 1);
+        line.start = start;
+        line.len = len;
+        line.last = (last_start, last_end);
+
+        // Reading a value which differs costs more than reading it as the tokenizer does, and
+        //  more again when which of the values differ changes from line to line, which the
+        //  processor can not then predict. So when too many do, which is measured over a number
+        //  of lines, the lines are left to the tokenizer for a while.
+        const WINDOW: usize = 32;
+        let mut lines = 0;
+        // The values which differed, and the columns which differed in one line and not the next
+        let (mut differed, mut swapped) = (0, 0);
+        let mut columns_above = 0u64;
+        while self.read_line(py, data, cache)? {
+            lines += 1;
+            let columns = self.changed.iter().fold(0u64, |columns, changed| columns | 1 << (changed.column % 64));
+            differed += self.changed.len();
+            swapped += (columns ^ columns_above).count_ones() as usize;
+            columns_above = columns;
+            if lines % WINDOW == 0 {
+                // Measured, comparing lines is slower when some two fifths of the values differ
+                //  and they are in the same columns of every line, and when a fifth do in
+                //  columns picked at random
+                if (2 * differed + swapped) * 5 > 4 * self.columns * WINDOW {
+                    self.line_pause = (self.line_pause * 2).max(256);
+                    self.line_after = self.rows.len() + self.line_pause;
+                    break;
+                }
+                (differed, swapped) = (0, 0);
+            }
+        }
+        self.line_attempts += lines;
+        Ok(lines)
+    }
+
+    /// Read a row from the line after `self.line`, if it is as long and each part of it which
+    /// differs has as many values as the same part of that line - and it then becomes
+    /// `self.line`. If not, returns false, and no row has been added.
+    #[inline(always)]
+    fn read_line(&mut self, py: Python, data: &str, cache: &mut StringCache) -> PyResult<bool> {
+        let bytes = data.as_bytes();
+        let len = self.line.len;
+        let start = self.line.start + len;
+        if bytes.len() - start < len || bytes[start + len - 1] != b'\n' {
+            return Ok(false);
+        }
+        let above = &bytes[start - len..start];
+        let line = &bytes[start..start + len];
+        let word = |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let column_starts = &self.line.column_starts[..];
+
+        // Find the values which differ, without changing anything until the whole line is known
+        //  to be a row
+        self.changed.clear();
+        // The line is the same as the one above, or has been read, up to here. (The newline, which
+        //  is the same, belongs to no column.)
+        let mut at = 0;
+        while at < len - 1 {
+            // The first byte from there which differs from the line above, a word at a time. The
+            //  last word of a line starts before `at` if it has to, to be within the line.
+            let (word_at, differs) = if len >= 8 {
+                let word_at = at.min(len - 8);
+                (word_at, word(above, word_at) ^ word(line, word_at))
+            } else {
+                (0, (0..len).fold(0, |differs, i| differs | ((above[i] ^ line[i]) as u64) << (8 * i)))
+            };
+            let differs = differs & (u64::MAX << (8 * (at - word_at)));
+            if differs == 0 {
+                at = word_at + 8;
+                continue;
+            }
+            let differs_at = word_at + differs.trailing_zeros() as usize / 8;
+
+            // Read the values from the column which differs, up to where a value next starts
+            //  where one does in the line above. Up to there, there must be as many values as
+            //  the line above has: a value may be longer than the one above it and so start
+            //  earlier or end later, as long as the line gets back in step.
+            let differs_in = self.line.column_at[differs_at] as usize;
+            let differs_after_value = differs_at > self.line.column_ends[differs_in];
+
+            // Most often only that column's value differs, and the next one starts where the one
+            //  above it does. Where that is is known without reading the value, so the processor
+            //  can be comparing what follows while it does.
+            if !differs_after_value {
+                let next_start = column_starts[differs_in + 1];
+                let value_at = skip_spaces(bytes, start + column_starts[differs_in]);
+                if let Some((value_start, value_end, after)) = line_value(bytes, value_at) {
+                    if skip_spaces(bytes, after) == start + next_start {
+                        self.changed.push(Changed {
+                            column: differs_in, at: value_at - start, after: after - start, start: value_start, end: value_end,
+                        });
+                        at = next_start;
+                        continue;
+                    }
+                }
+            }
+
+            // If only the spaces after the column's value differ, the next value starts there
+            let (first, mut pos) = if differs_after_value {
+                (differs_in + 1, start + differs_at)
+            } else {
+                (differs_in, start + column_starts[differs_in])
+            };
+            let mut column = first;
+            loop {
+                pos = skip_spaces(bytes, pos);
+                if column != first && pos - start == column_starts[column] {
+                    break;
+                }
+                if column == self.columns {
+                    return Ok(false);
+                }
+                let Some((value_start, value_end, after)) = line_value(bytes, pos) else { return Ok(false) };
+                self.changed.push(Changed { column, at: pos - start, after: after - start, start: value_start, end: value_end });
+                column += 1;
+                pos = after;
+            }
+            // (Which is after the byte which differs, as that is in the first of the columns read)
+            at = pos - start;
+        }
+
+        // The row is the strings of the row above, but for the values which differ
+        // SAFETY: the thread is attached to the interpreter. The list is new, and each of its
+        //  items is set once, to an owned reference. The string above each column is in the row
+        //  above, which keeps it alive.
+        unsafe {
+            let row = ffi::PyList_New(self.columns as ffi::Py_ssize_t);
+            if row.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let strings_above = |row: *mut ffi::PyObject, above: &[Above], columns: std::ops::Range<usize>| {
+                for column in columns {
+                    ffi::Py_INCREF(above[column].string);
+                    ffi::PyList_SET_ITEM(row, column as ffi::Py_ssize_t, above[column].string);
+                }
+            };
+            let mut next = 0;
+            // The columns in a row whose values start in different places from the ones above
+            //  them: the first and last, and the part of the line in which they start or started
+            let mut moved: Option<(usize, usize, usize, usize)> = None;
+            for &Changed { column, at, after, start: value_start, end: value_end } in &self.changed {
+                strings_above(row, &self.above, next..column);
+                next = column + 1;
+                let string = if value_end - value_start > StringCache::MAX_LEN {
+                    self.above[column].key = Self::LONG_KEY;
+                    self.above_long[column] = TokenValue { start: value_start, end: value_end };
+                    PyString::new(py, &data[value_start..value_end]).into_ptr()
+                } else {
+                    let key = match bytes.get(value_start..value_start + 16) {
+                        Some(following) => StringCache::key_within(following.try_into().unwrap(), value_end - value_start),
+                        None => StringCache::key(&bytes[value_start..value_end]),
+                    };
+                    self.above[column].key = key;
+                    cache.get_keyed(py, key, data, value_start, value_end).into_ptr()
+                };
+                self.above[column].string = string;
+                ffi::PyList_SET_ITEM(row, column as ffi::Py_ssize_t, string);
+
+                // The value may start and end in different places from the one above it
+                self.line.column_ends[column] = after;
+                let was_at = self.line.column_starts[column];
+                if column != 0 && at != was_at {
+                    self.line.column_starts[column] = at;
+                    let (from, to) = (at.min(was_at), at.max(was_at));
+                    moved = Some(match moved {
+                        Some((first, last, moved_from, moved_to)) if last + 1 == column => {
+                            (first, column, moved_from.min(from), moved_to.max(to))
+                        }
+                        Some((first, last, moved_from, moved_to)) => {
+                            self.line.columns_moved(first, last, moved_from, moved_to);
+                            (column, column, from, to)
+                        }
+                        None => (column, column, from, to),
+                    });
+                }
+            }
+            if let Some((first, last, moved_from, moved_to)) = moved {
+                self.line.columns_moved(first, last, moved_from, moved_to);
+            }
+            strings_above(row, &self.above, next..self.columns);
+            self.rows.push(row);
+        }
+        self.line.last = match self.changed.last() {
+            Some(changed) if changed.column + 1 == self.columns => (changed.start, changed.end),
+            _ => (self.line.last.0 + len, self.line.last.1 + len),
+        };
+        self.line.start = start;
+        Ok(true)
+    }
+
     /// Move the complete rows into a Python list.
     fn take<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         // SAFETY: the list is new, and each of its items is set once, to an owned reference
@@ -700,6 +1008,93 @@ impl LoopRows {
             }
             Ok(list.cast_into_unchecked())
         }
+    }
+}
+
+/// Where the spaces from `pos` end. There must be something other than a space after them.
+#[inline(always)]
+fn skip_spaces(bytes: &[u8], mut pos: usize) -> usize {
+    // There are a different number of spaces each time, which is found without a branch on each
+    while let Some(word) = bytes.get(pos..pos + 8) {
+        let not_spaces = u64::from_le_bytes(word.try_into().unwrap()) ^ (u64::MAX / 0xFF * b' ' as u64);
+        if not_spaces != 0 {
+            return pos + not_spaces.trailing_zeros() as usize / 8;
+        }
+        pos += 8;
+    }
+    while bytes[pos] == b' ' {
+        pos += 1;
+    }
+    pos
+}
+
+/// The value which starts at `start`, in a line being read by LoopRows::read_line(). Returns
+/// where its text is and where the value ends, if it is a value which can be read without the
+/// tokenizer: not a keyword, a comment, or anything else which is not simply a value, and
+/// followed by a space or by a newline.
+#[inline(always)]
+fn line_value(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    let first = bytes[start];
+    if first == b'\'' || first == b'"' {
+        // A quoted value ends at the first quote which is followed by whitespace
+        let mut pos = start + 1;
+        loop {
+            let byte = *bytes.get(pos)?;
+            pos += 1;
+            if byte == b'\n' {
+                return None;
+            }
+            if byte == first {
+                match *bytes.get(pos)? {
+                    b' ' | b'\n' => break,
+                    // Other whitespace, or what may be Unicode whitespace, is for the tokenizer
+                    after if scan::stops_token(after) => return None,
+                    _ => {}
+                }
+            }
+        }
+        let (text_start, text_end) = (start + 1, pos - 1);
+        // An empty value, and a quoted stop_, are for the tokenizer and what follows it
+        if text_start == text_end || (text_end - text_start == 5 && bytes[text_end - 1] == b'_') {
+            return None;
+        }
+        Some((text_start, text_end, pos))
+    } else {
+        let flags = scan::TOKEN_START[first as usize];
+        if flags & (scan::START_SPECIAL | scan::START_UNDERSCORE) != 0 {
+            return None;
+        }
+        // Most values are shorter than a word, in which the first byte which could end a value
+        //  is found at once: one which is not a printable ASCII character
+        const ONES: u64 = u64::MAX / 0xFF;
+        let mut end = start;
+        while let Some(word) = bytes.get(end..end + 8) {
+            let word = u64::from_le_bytes(word.try_into().unwrap());
+            // Bytes less than 0x21 (the lowest of them exactly), and bytes of 0x80 and above
+            let stops = ((word.wrapping_sub(ONES * 0x21) & !word) | word) & (ONES * 0x80);
+            if stops != 0 {
+                end += stops.trailing_zeros() as usize / 8;
+                break;
+            }
+            end += 8;
+        }
+        loop {
+            let byte = *bytes.get(end)?;
+            if byte <= b' ' || byte >= 0x80 {
+                // Other whitespace, a control character, or what may be Unicode whitespace is
+                //  for the tokenizer
+                if byte != b' ' && byte != b'\n' {
+                    return None;
+                }
+                break;
+            }
+            end += 1;
+        }
+        // Every keyword ends with an underscore
+        if end == start || (flags & scan::START_KEYWORD != 0 && bytes[end - 1] == b'_') {
+            return None;
+        }
+        Some((start, end, end))
     }
 }
 
@@ -1564,6 +1959,21 @@ fn read_ordinary_values(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             break Err(error);
         }
         last = Some((start, end, line));
+
+        // If that completed a row which is the whole of a line, the lines which follow are
+        //  probably laid out as it is, and can be read by comparing each with the one above it
+        if rows.column == 0 && rows.line_attempts > 0 && rows.rows.len() >= rows.line_after {
+            match rows.read_lines(py, data, start, end, string_cache) {
+                Ok(0) => {}
+                Ok(lines) => {
+                    line += lines;
+                    // The newline of the last line is still to be passed
+                    pos = rows.line.start + rows.line.len - 1;
+                    last = Some((rows.line.last.0, rows.line.last.1, line));
+                }
+                Err(error) => break Err(error),
+            }
+        }
     };
 
     tokenizer.window = window;

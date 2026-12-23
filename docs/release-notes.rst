@@ -6,11 +6,18 @@ Release notes
 
 Minor improvements:
 
-- Reading NMR-STAR is a little over twice as fast, and writing it is about twice as fast. What is read and written is
-  unchanged.
+- Reading NMR-STAR is 2.6 times as fast over the whole BMRB archive, and nearly 4 times as fast for entries larger than
+  1 MB.
+- Writing NMR-STAR is twice as fast over the whole archive. With ``skip_empty_tags=True`` it is 7 times as fast.
+- Reading with ``convert_data_types=True`` is 2.6 times as fast over the whole archive.
+- What is read and written is unchanged, other than by the bug fixes below.
 
 Bug fixes:
 
+- ``from_file()`` and ``from_string()`` of :py:class:`pynmrstar.Entry` and :py:class:`pynmrstar.Saveframe` now use the
+  ``schema`` they are given when ``convert_data_types=True``. It was ignored, and the default schema used instead.
+- Writing an entry, saveframe, or loop with ``skip_empty_tags=True`` no longer raises a ``ValueError`` if a loop has
+  only null values. As none of its tags would be printed, the loop is left out.
 - :py:func:`pynmrstar.utils.quote_value` returned what it had returned before for a value equal to the one given, even
   if the two are not written the same way: after ``Decimal('1.5')``, ``Decimal('1.50')`` was written as ``1.5``, and
   after ``0.0``, ``-0.0`` was written as ``0.0``. It also kept returning what a value was written as before

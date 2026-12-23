@@ -208,15 +208,26 @@ class Loop(object):
     def __str__(self, skip_empty_loops: bool = False, skip_empty_tags: bool = False) -> str:
         """Returns the loop in STAR format as a string."""
 
-        # If skipping null tags, filter and recurse (this path stays in Python)
+        def check_category() -> None:
+            if self.category is None and len(self._tags) > 0:
+                raise InvalidStateError("The category was never set for this loop. Either add a tag with the category "
+                                        "intact, specify it when generating the loop, or set it using "
+                                        "Loop.set_category().")
+
+        # If skipping null tags, filter and recurse. Entries and saveframes usually do the same in Rust, in
+        #  columns_with_data() in src/accelerators.rs.
         if skip_empty_tags and len(self.data) > 0:
             has_data = [not all([_ in definitions.NULL_VALUES for _ in column]) for column in zip(*self.data)]
+            # With no tags left there is no loop to print. (But a loop which could not be printed if it did have
+            #  values - one with no category, or whose data doesn't match its tags - is still an error.)
+            if self._tags and not any(has_data) and \
+                    all(isinstance(row, (list, tuple)) and len(row) == len(self._tags) for row in self.data):
+                check_category()
+                return ""
             return self.filter([tag for x, tag in enumerate(self._tags) if has_data[x]]).format()
 
         # Check to make sure our category is set
-        if self.category is None and len(self._tags) > 0:
-            raise InvalidStateError("The category was never set for this loop. Either add a tag with the category "
-                                    "intact, specify it when generating the loop, or set it using Loop.set_category().")
+        check_category()
 
         # Use the Rust implementation for the main formatting work
         # Pass STR_CONVERSION_DICT so Rust can handle conversions
@@ -565,9 +576,16 @@ class Loop(object):
         # Auto convert data types if option set
         if convert_data_types:
             schema = utils.get_schema(schema)
-            for row in pending_data:
-                for tag_id, datum in enumerate(row):
-                    row[tag_id] = schema.convert_tag(f"{self.category}.{self._tags[tag_id]}", datum)
+            full_tags = [f"{self.category}.{tag}" for tag in self._tags]
+            # Each distinct value need only be converted once, unless a subclass might convert it differently
+            #  each time, or a tag isn't in the schema, which is warned about
+            if type(schema) is Schema and all(tag.lower() in schema.schema for tag in full_tags) \
+                    and all(type(row) is list for row in pending_data):
+                pynmrstar_parser.convert_rows(pending_data, full_tags, schema.convert_tag)
+            else:
+                for row in pending_data:
+                    for tag_id, datum in enumerate(row):
+                        row[tag_id] = schema.convert_tag(full_tags[tag_id], datum)
 
         # Add the data at the very end to ensure that errors are caught before we mutate the data
         self.data.extend(pending_data)
@@ -802,7 +820,8 @@ class Loop(object):
         to customize how the loop is printed.
 
         skip_empty_loops will omit printing loops with no tags at all. (A loop with null tags is not "empty".)
-        skip_empty_tags will omit tags in the loop which have no non-null values."""
+        skip_empty_tags will omit tags in the loop which have no non-null values.
+          (A loop with only null values is omitted entirely.)"""
 
         return self.__str__(skip_empty_loops=skip_empty_loops, skip_empty_tags=skip_empty_tags)
 
@@ -1233,3 +1252,7 @@ class Loop(object):
                         errors.append(_non_ascii_error(tag, datum))
 
         return errors
+
+
+# What writes a loop, as defined here. If either is replaced, saveframe._format_saveframes() leaves loops to it.
+_WRITERS = (Loop.format, Loop.__str__)
