@@ -163,6 +163,28 @@ class TestParserFastPath(unittest.TestCase):
                         Entry.from_string(text.replace('stop_ save_', 'loop_ stop_ save_'))
                     self.assertEqual(error.exception.line_number, lines)
 
+    def test_values_under_embedded_star(self):
+        """A value which is embedded STAR is not read as it is in the file, so its text is kept somewhere else.
+        The value below it is compared with it, whatever kind of value that is."""
+
+        embedded = "\n;\n\n   some text\n   ;\n   embedded value\n   ;\n;\n"
+        text = "\nsome text\n;\nembedded value\n;"
+        # Enough rows that the end of the data, which is read differently, is not near
+        more = [[f"value_{number}", str(number)] for number in range(40)]
+        after = "".join(f"{' '.join(row)}\n" for row in more)
+        for below, value in [("x", "x"), ("fifteen_letters", "fifteen_letters"), ("sixteen__letters", "sixteen__letters"),
+                             ("a_much_longer_plain_value", "a_much_longer_plain_value"),
+                             ("'a quoted value of some length'", "a quoted value of some length"), (embedded, text)]:
+            with self.subTest(below=below):
+                loop = Loop.from_string(f"loop_ _L.a _L.b {embedded} 1\n{below} 2\n{below} 3\n{after} stop_")
+                self.assertEqual(loop.data, [[text, '1'], [value, '2'], [value, '3']] + more)
+
+        # As such a value is written when it is in a loop
+        loop = Loop.from_scratch('_L')
+        loop.add_tag(['a', 'b'])
+        loop.add_data([["first\n;\nembedded\n;\n", '1'], ["a_much_longer_plain_value", '2']] + more)
+        self.assertEqual(Loop.from_string(str(loop)).data[1:], loop.data[1:])
+
 
 def loop_data(rows, tags):
     """The data parsed from a loop with the given lines, and its number of tags."""
