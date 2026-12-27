@@ -167,7 +167,8 @@ class Entry(object):
                      parse_into=self,
                      source=self.source,
                      convert_data_types=kwargs.get('convert_data_types', False),
-                     raise_parse_warnings=kwargs.get('raise_parse_warnings', False))
+                     raise_parse_warnings=kwargs.get('raise_parse_warnings', False),
+                     schema=kwargs.get('schema', None))
 
     def __iter__(self) -> saveframe_mod.Saveframe:
         """ Yields each of the saveframes contained within the entry. """
@@ -220,9 +221,29 @@ class Entry(object):
     def __str__(self, skip_empty_loops: bool = False, skip_empty_tags: bool = False, show_comments: bool = True) -> str:
         """Returns the entire entry in STAR format as a string."""
 
+        saveframes = list(self)
+
+        # Format the entry all at once, if possible
+        to_format = []
+        seen_categories = set()
+        for saveframe_obj in saveframes:
+            if type(saveframe_obj) is not saveframe_mod.Saveframe:
+                break
+            # Only the first saveframe in each category has a comment
+            category = saveframe_obj.category
+            comment = saveframe_obj._get_comment(True) if show_comments and category not in seen_categories else ""
+            seen_categories.add(category)
+            to_format.append((saveframe_obj, comment))
+        else:
+            result = saveframe_mod._format_saveframes(f"data_{self.entry_id}\n\n", to_format,
+                                                      skip_empty_loops, skip_empty_tags)
+            if result is not None:
+                return result
+
+        # Otherwise, format each saveframe individually
         sf_strings = []
         seen_saveframes = {}
-        for saveframe_obj in self:
+        for saveframe_obj in saveframes:
             if saveframe_obj.category in seen_saveframes:
                 sf_strings.append(saveframe_obj.format(skip_empty_loops=skip_empty_loops,
                                                        skip_empty_tags=skip_empty_tags, show_comments=False))
@@ -535,6 +556,7 @@ class Entry(object):
 
         skip_empty_loops will omit printing loops with no tags at all. (A loop with null tags is not "empty".)
         skip_empty_tags will omit tags in the saveframes and loops which have no non-null values.
+          (A loop with only null values is omitted entirely.)
         show_comments will show the standard comments before a saveframe."""
 
         return self.__str__(skip_empty_loops=skip_empty_loops, skip_empty_tags=skip_empty_tags,
@@ -1712,6 +1734,7 @@ class Entry(object):
         show_comments=False to disable the comments that are by default inserted. Ignored when writing json.
         skip_empty_loops=False to force printing loops with no tags at all (loops with null tags are still printed)
         skip_empty_tags=True will omit tags in the saveframes and loops which have no non-null values.
+          (A loop with only null values is omitted entirely.)
         format_=json to write to the file in JSON format."""
 
         write_to_file(self, file_name=file_name, format_=format_, show_comments=show_comments,

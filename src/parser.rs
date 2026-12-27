@@ -3,10 +3,12 @@ use std::collections::HashSet;
 
 use pyo3::prelude::*;
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
 use pyo3::types::{IntoPyDict, PyList, PyString};
 use pyo3::{import_exception, intern};
 
-use crate::utils::{fix_multiline_semicolons, is_reserved_keyword, starts_with_ignore_case};
+use crate::scan::{self, Window};
+use crate::utils::{is_reserved_keyword, normalize, starts_with_ignore_case};
 
 // Import the ParsingError exception from pynmrstar.exceptions
 import_exception!(pynmrstar.exceptions, ParsingError);
@@ -51,8 +53,10 @@ pub struct TokenizerState<'a> {
     /// Line number (0-based) where non-standard whitespace was first encountered, if any.
     pub unusual_whitespace_line: Option<usize>,
     /// Lines this tokenizer's data gained over the file it was read from, from
-    /// fix_multiline_semicolons() splitting `;content` in two. See source_line().
+    /// normalize() splitting `;content` in two. See source_line().
     inserted_lines: Vec<usize>,
+    /// The classes of the bytes around index, which ordinary tokens are found with
+    window: Window,
 }
 
 impl<'a> TokenizerState<'a> {
@@ -65,6 +69,7 @@ impl<'a> TokenizerState<'a> {
             last_delimiter: ' ',
             unusual_whitespace_line: None,
             inserted_lines: Vec::new(),
+            window: Window::none(),
         }
     }
 
@@ -76,6 +81,7 @@ impl<'a> TokenizerState<'a> {
         self.last_delimiter = ' ';
         self.unusual_whitespace_line = None;
         self.inserted_lines.clear();
+        self.window = Window::none();
     }
 
     /// Translate a line number in the data being tokenized back to the line of
@@ -219,6 +225,15 @@ impl<'a> TokenizerState<'a> {
     }
 
     pub fn get_token(&mut self) -> Result<Option<(usize, usize)>, String> {
+        // Nearly every token is an ordinary one, which is found without looking at each byte
+        let bytes = self.full_data.as_bytes();
+        if let Some((start, end, _)) = scan::next_ordinary(bytes, &mut self.window, &mut self.index, &mut self.line_no) {
+            self.last_delimiter = if bytes[start] == b'$' && end - start > 1 { '$' } else { ' ' };
+            self.token_line = self.source_line(self.line_no + 1);
+            return Ok(Some((start, end)));
+        }
+        // Anything else is read a byte at a time, from where the whitespace before it ended
+
         // Reset delimiter
         self.last_delimiter = '?';
 
@@ -384,21 +399,43 @@ struct StringCache {
     shift: u32,
 }
 
+/// Aligned so that a slot is always within one cache line: the slots are read at random
+#[repr(align(32))]
 struct CacheSlot {
     /// The key of the token in this slot (see StringCache::key()), and the string created for it
     key: (u64, u64),
     string: Option<Py<PyString>>,
 }
 
+/// For each token length a key can hold, the bytes of its two words which belong to the token
+static KEY_MASKS: [(u64, u64); 16] = {
+    let mut masks = [(0u64, 0u64); 16];
+    let mut len = 0;
+    while len < 16 {
+        masks[len] = if len < 8 {
+            ((1u64 << (8 * len)) - 1, 0)
+        } else if len == 8 {
+            (u64::MAX, 0)
+        } else {
+            (u64::MAX, (1u64 << (8 * (len - 8))) - 1)
+        };
+        len += 1;
+    }
+    masks
+};
+
 impl StringCache {
     /// The longest token cached: its bytes and its length must fit in the 16 bytes of a key
     const MAX_LEN: usize = 15;
+
+    /// A key no token has: no key has a length this large in its last byte
+    const NO_KEY: (u64, u64) = (u64::MAX, u64::MAX);
 
     /// A cache sized for parsing data_len bytes: larger files have more distinct values, but a
     /// small file should not pay to allocate a large cache.
     fn new(data_len: usize) -> Self {
         let bits = (data_len / 64).max(1).ilog2().clamp(8, 15);
-        let slots = (0..1usize << bits).map(|_| CacheSlot { key: (0, 0), string: None }).collect();
+        let slots = (0..1usize << bits).map(|_| CacheSlot { key: Self::NO_KEY, string: None }).collect();
         StringCache { slots, shift: 64 - bits }
     }
 
@@ -424,13 +461,30 @@ impl StringCache {
         (low, high | (len as u64) << 56)
     }
 
+    /// The key() of the token of `len` bytes (at most MAX_LEN) at the start of `bytes`, for a
+    /// token which is followed by enough data to read 16 bytes whatever its length. There is
+    /// then no need to branch on the length, which is as good as random.
+    #[inline(always)]
+    fn key_within(bytes: &[u8; 16], len: usize) -> (u64, u64) {
+        let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let (low_mask, high_mask) = KEY_MASKS[len];
+        (low & low_mask, (high & high_mask) | (len as u64) << 56)
+    }
+
     /// The Python string for a token.
     #[inline]
     fn get<'py>(&mut self, py: Python<'py>, token: &str) -> Bound<'py, PyString> {
         if token.len() > Self::MAX_LEN {
             return PyString::new(py, token);
         }
-        let key = Self::key(token.as_bytes());
+        self.get_keyed(py, Self::key(token.as_bytes()), token, 0, token.len())
+    }
+
+    /// The Python string for the token `data[start..end]`, which is at most MAX_LEN bytes and
+    /// has the given key.
+    #[inline(always)]
+    fn get_keyed<'py>(&mut self, py: Python<'py>, key: (u64, u64), data: &str, start: usize, end: usize) -> Bound<'py, PyString> {
         // Multiply-shift hashing of each half of the key
         let hash = key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ key.1.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         let slot = &mut self.slots[(hash >> self.shift) as usize];
@@ -439,6 +493,12 @@ impl StringCache {
                 return string.bind(py).clone();
             }
         }
+        Self::fill(py, slot, key, &data[start..end])
+    }
+
+    /// Create the string of a token which is not in the cache, replacing whichever was in its slot.
+    #[inline(never)]
+    fn fill<'py>(py: Python<'py>, slot: &mut CacheSlot, key: (u64, u64), token: &str) -> Bound<'py, PyString> {
         let string = PyString::new(py, token);
         slot.key = key;
         slot.string = Some(string.clone().unbind());
@@ -478,9 +538,640 @@ impl TokenValue {
     }
 }
 
-struct LoopStatistics {
-    total_data_items: usize,
-    loop_count: usize,
+/// The value above the next one of a column, which most values are equal to.
+#[derive(Clone, Copy)]
+struct Above {
+    /// The StringCache::key() of the value, LONG_KEY if it is too long to have one, or NO_KEY
+    key: (u64, u64),
+    /// Its string, which the row above keeps alive
+    string: *mut ffi::PyObject,
+}
+
+/// The rows of the loop being read, which are built as its values are.
+///
+/// Each row is a Python list, filled in place: it is not reachable from Python until the loop is
+/// complete. A value equal to the one above it shares its string, as do equal short values
+/// throughout the file (see StringCache) - NMR-STAR is repetitive enough that few values need a
+/// string of their own.
+struct LoopRows {
+    /// The number of values in a row
+    columns: usize,
+    /// The column of the next value
+    column: usize,
+    /// The row being filled, when column is not 0. Owned.
+    row: *mut ffi::PyObject,
+    /// The complete rows. Owned.
+    rows: Vec<*mut ffi::PyObject>,
+    above: Vec<Above>,
+    /// The text of the value above, for the columns whose Above has LONG_KEY
+    above_long: Vec<TokenValue>,
+    /// The last value added, for error messages
+    last: Option<TokenValue>,
+    /// The line the last row was read from, when rows are being read a line at a time
+    line: Line,
+    /// How many more times a line may be found not to be laid out as the one above it, before
+    /// no more are looked at. Every line which is adds to it.
+    line_attempts: usize,
+    /// The values of a line which differ from those above them, in the order of their columns
+    changed: Vec<Changed>,
+    /// The number of rows the loop must have before its lines are next compared, and how many
+    /// rows were last waited for
+    line_after: usize,
+    line_pause: usize,
+}
+
+/// A line of a loop which holds exactly one row, with only spaces around its values. The lines
+/// after it which are as long as it is nearly always have the same values in most of their
+/// columns, in the same places - software writes loops with their columns aligned - and then
+/// only the parts of a line which differ from the line above need reading. Comparing the lines
+/// a word at a time finds those without looking at the rest.
+struct Line {
+    /// Where the line starts, and its length including its newline
+    start: usize,
+    len: usize,
+    /// Where the part of the line which belongs to each column starts: at the start of the line
+    /// for the first column and at the start of its value for the others, so that a column has
+    /// its value and the spaces after it. Followed by where the newline is.
+    column_starts: Vec<usize>,
+    /// Where the value of each column ends, with its quote if it has one
+    column_ends: Vec<usize>,
+    /// The column each byte of the line belongs to
+    column_at: Vec<u32>,
+    /// Where the text of the line's last value is
+    last: (usize, usize),
+}
+
+impl Line {
+    /// Bring `column_at` up to date with `column_starts`, for columns `first` to `last` (none of
+    /// them the first column), all of which have moved: each starts within `from..to`, and did.
+    /// The columns before and after them have not moved, so the first of those starts before
+    /// `from` and the second no earlier than `to`: the bytes of `from..to` each belong to one
+    /// of the columns which moved, or to the one before them.
+    fn columns_moved(&mut self, first: usize, last: usize, from: usize, to: usize) {
+        for column in first - 1..=last {
+            let column_from = self.column_starts[column].max(from);
+            let column_to = self.column_starts[column + 1].min(to);
+            if column_from < column_to {
+                self.column_at[column_from..column_to].fill(column as u32);
+            }
+        }
+    }
+}
+
+/// A value of a line which differs from the one above it
+#[derive(Clone, Copy)]
+struct Changed {
+    column: usize,
+    /// Where the value starts and ends in the line, with its quotes if it has them
+    at: usize,
+    after: usize,
+    /// Where its text is in the data
+    start: usize,
+    end: usize,
+}
+
+
+impl LoopRows {
+    /// The key of a value too long for the string cache. No token has this length in its key.
+    const LONG_KEY: (u64, u64) = (0, 0xFE << 56);
+
+    fn new() -> Self {
+        LoopRows {
+            columns: 0,
+            column: 0,
+            row: std::ptr::null_mut(),
+            rows: Vec::new(),
+            above: Vec::new(),
+            above_long: Vec::new(),
+            last: None,
+            line: Line { start: 0, len: 0, column_starts: Vec::new(), column_ends: Vec::new(), column_at: Vec::new(), last: (0, 0) },
+            line_attempts: 0,
+            changed: Vec::new(),
+            line_after: 0,
+            line_pause: 0,
+        }
+    }
+
+    /// Discard any rows, and start a loop with the given number of columns.
+    fn start(&mut self, _py: Python, columns: usize) {
+        self.release();
+        self.columns = columns;
+        self.above.clear();
+        self.above.resize(columns, Above { key: StringCache::NO_KEY, string: std::ptr::null_mut() });
+        self.above_long.clear();
+        self.above_long.resize(columns, TokenValue { start: 0, end: 0 });
+        self.last = None;
+        self.line_attempts = 16;
+        self.line_after = 0;
+        self.line_pause = 0;
+    }
+
+    /// Release the rows which were never added to a loop. Requires the thread to be attached to
+    /// the interpreter, as it is throughout parsing.
+    fn release(&mut self) {
+        // SAFETY: each pointer is an owned reference to a list. A row being filled has null
+        //  items, which the deallocation of a list allows.
+        unsafe {
+            if !self.row.is_null() {
+                ffi::Py_DECREF(self.row);
+            }
+            for row in self.rows.drain(..) {
+                ffi::Py_DECREF(row);
+            }
+        }
+        self.row = std::ptr::null_mut();
+        self.column = 0;
+    }
+
+    /// Whether any value has been added
+    fn has_values(&self) -> bool {
+        self.column != 0 || !self.rows.is_empty()
+    }
+
+    /// Add the next value: an ordinary token, `data[start..end]`. The value above it may be one whose
+    /// text is in `rewritten`.
+    #[inline(always)]
+    fn push_ordinary(&mut self, py: Python, data: &str, rewritten: &str, start: usize, end: usize, cache: &mut StringCache) -> PyResult<()> {
+        let bytes = data.as_bytes();
+        let len = end - start;
+        if len > StringCache::MAX_LEN || bytes.len() - start < 16 {
+            return self.push_value(py, TokenValue { start, end }, data, rewritten, cache);
+        }
+        let key = StringCache::key_within(bytes[start..start + 16].try_into().unwrap(), len);
+        let above = &mut self.above[self.column];
+        let string = if above.key == key {
+            // SAFETY: the string is that of the value above, which is in the row above
+            unsafe { ffi::Py_INCREF(above.string) };
+            above.string
+        } else {
+            let string = cache.get_keyed(py, key, data, start, end).into_ptr();
+            *above = Above { key, string };
+            string
+        };
+        self.push_string(py, string)
+    }
+
+    /// Add the next value, whatever kind of token it is.
+    fn push_value(&mut self, py: Python, value: TokenValue, data: &str, rewritten: &str, cache: &mut StringCache) -> PyResult<()> {
+        let text = value.as_str(data, rewritten);
+        let above = self.above[self.column];
+        let key = if text.len() <= StringCache::MAX_LEN { StringCache::key(text.as_bytes()) } else { Self::LONG_KEY };
+        let same = above.key == key
+            && (key != Self::LONG_KEY || self.above_long[self.column].as_str(data, rewritten) == text);
+        let string = if same {
+            // SAFETY: the string is that of the value above, which is in the row above
+            unsafe { ffi::Py_INCREF(above.string) };
+            above.string
+        } else {
+            let string = if key == Self::LONG_KEY {
+                self.above_long[self.column] = value;
+                PyString::new(py, text).into_ptr()
+            } else {
+                cache.get_keyed(py, key, text, 0, text.len()).into_ptr()
+            };
+            self.above[self.column] = Above { key, string };
+            string
+        };
+        self.last = Some(value);
+        self.push_string(py, string)
+    }
+
+    /// Add the next value, given an owned reference to its string.
+    #[inline(always)]
+    fn push_string(&mut self, py: Python, string: *mut ffi::PyObject) -> PyResult<()> {
+        if self.column == 0 {
+            // SAFETY: the thread is attached to the interpreter
+            let row = unsafe { ffi::PyList_New(self.columns as ffi::Py_ssize_t) };
+            if row.is_null() {
+                // SAFETY: the reference is owned, and is not used again
+                unsafe { ffi::Py_DECREF(string) };
+                return Err(PyErr::fetch(py));
+            }
+            self.row = row;
+        }
+        // SAFETY: row is a new list of `columns` items, of which item `column` (which is less
+        //  than `columns`) has not been set
+        unsafe { ffi::PyList_SET_ITEM(self.row, self.column as ffi::Py_ssize_t, string) };
+        self.column += 1;
+        if self.column == self.columns {
+            self.rows.push(self.row);
+            self.row = std::ptr::null_mut();
+            self.column = 0;
+        }
+        Ok(())
+    }
+
+    /// Read the rows of the lines which follow the row just completed, for as long as each is
+    /// laid out as the line above it. The last value of the row is `data[last_start..last_end]`.
+    /// Returns the number of lines read, the last of which is then `self.line`.
+    #[inline]
+    fn read_lines(&mut self, py: Python, data: &str, last_start: usize, last_end: usize, cache: &mut StringCache) -> PyResult<usize> {
+        let bytes = data.as_bytes();
+        self.line_attempts -= 1;
+        // Only spaces may follow the row on its line, and the next line must be as long
+        let mut newline = last_end;
+        while bytes.get(newline) == Some(&b' ') {
+            newline += 1;
+        }
+        if bytes.get(newline) != Some(&b'\n') {
+            return Ok(0);
+        }
+        let Some(before) = memchr::memrchr(b'\n', &bytes[..last_start]) else { return Ok(0) };
+        let start = before + 1;
+        let len = newline + 1 - start;
+        if bytes.get(newline + len) != Some(&b'\n') {
+            return Ok(0);
+        }
+
+        // The row must be all there is on the line. As the line ends with the row's last value,
+        //  it is if the line has as many values as a row has.
+        let line = &mut self.line;
+        line.column_starts.clear();
+        line.column_ends.clear();
+        line.column_at.clear();
+        let mut pos = start;
+        loop {
+            while bytes[pos] == b' ' {
+                pos += 1;
+            }
+            if pos == newline {
+                break;
+            }
+            let column = line.column_starts.len();
+            let Some((_, _, after)) = line_value(bytes, pos).filter(|_| column < self.columns) else { return Ok(0) };
+            line.column_at.resize(if column == 0 { 0 } else { pos - start }, column.wrapping_sub(1) as u32);
+            line.column_starts.push(if column == 0 { 0 } else { pos - start });
+            line.column_ends.push(after - start);
+            pos = after;
+        }
+        if line.column_starts.len() != self.columns {
+            return Ok(0);
+        }
+        line.column_at.resize(len - 1, self.columns as u32 - 1);
+        line.column_starts.push(len - 1);
+        line.start = start;
+        line.len = len;
+        line.last = (last_start, last_end);
+
+        // Reading a value which differs costs more than reading it as the tokenizer does, and
+        //  more again when which of the values differ changes from line to line, which the
+        //  processor can not then predict. So when too many do, which is measured over a number
+        //  of lines, the lines are left to the tokenizer for a while.
+        const WINDOW: usize = 32;
+        let mut lines = 0;
+        // The values which differed, and the columns which differed in one line and not the next
+        let (mut differed, mut swapped) = (0, 0);
+        let mut columns_above = 0u64;
+        while self.read_line(py, data, cache)? {
+            lines += 1;
+            let columns = self.changed.iter().fold(0u64, |columns, changed| columns | 1 << (changed.column % 64));
+            differed += self.changed.len();
+            swapped += (columns ^ columns_above).count_ones() as usize;
+            columns_above = columns;
+            if lines % WINDOW == 0 {
+                // Measured, comparing lines is slower when some two fifths of the values differ
+                //  and they are in the same columns of every line, and when a fifth do in
+                //  columns picked at random
+                if (2 * differed + swapped) * 5 > 4 * self.columns * WINDOW {
+                    self.line_pause = (self.line_pause * 2).max(256);
+                    self.line_after = self.rows.len() + self.line_pause;
+                    break;
+                }
+                (differed, swapped) = (0, 0);
+            }
+        }
+        self.line_attempts += lines;
+        Ok(lines)
+    }
+
+    /// Read a row from the line after `self.line`, if it is as long and each part of it which
+    /// differs has as many values as the same part of that line - and it then becomes
+    /// `self.line`. If not, returns false, and no row has been added.
+    #[inline(always)]
+    fn read_line(&mut self, py: Python, data: &str, cache: &mut StringCache) -> PyResult<bool> {
+        let bytes = data.as_bytes();
+        let len = self.line.len;
+        let start = self.line.start + len;
+        if bytes.len() - start < len || bytes[start + len - 1] != b'\n' {
+            return Ok(false);
+        }
+        let above = &bytes[start - len..start];
+        let line = &bytes[start..start + len];
+        let word = |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let column_starts = &self.line.column_starts[..];
+
+        // Find the values which differ, without changing anything until the whole line is known
+        //  to be a row
+        self.changed.clear();
+        // The line is the same as the one above, or has been read, up to here. (The newline, which
+        //  is the same, belongs to no column.)
+        let mut at = 0;
+        while at < len - 1 {
+            // The first byte from there which differs from the line above, a word at a time. The
+            //  last word of a line starts before `at` if it has to, to be within the line.
+            let (word_at, differs) = if len >= 8 {
+                let word_at = at.min(len - 8);
+                (word_at, word(above, word_at) ^ word(line, word_at))
+            } else {
+                (0, (0..len).fold(0, |differs, i| differs | ((above[i] ^ line[i]) as u64) << (8 * i)))
+            };
+            let differs = differs & (u64::MAX << (8 * (at - word_at)));
+            if differs == 0 {
+                at = word_at + 8;
+                continue;
+            }
+            let differs_at = word_at + differs.trailing_zeros() as usize / 8;
+
+            // Read the values from the column which differs, up to where a value next starts
+            //  where one does in the line above. Up to there, there must be as many values as
+            //  the line above has: a value may be longer than the one above it and so start
+            //  earlier or end later, as long as the line gets back in step.
+            let differs_in = self.line.column_at[differs_at] as usize;
+            let differs_after_value = differs_at > self.line.column_ends[differs_in];
+
+            // Most often only that column's value differs, and the next one starts where the one
+            //  above it does. Where that is is known without reading the value, so the processor
+            //  can be comparing what follows while it does.
+            if !differs_after_value {
+                let next_start = column_starts[differs_in + 1];
+                let value_at = skip_spaces(bytes, start + column_starts[differs_in]);
+                if let Some((value_start, value_end, after)) = line_value(bytes, value_at) {
+                    if skip_spaces(bytes, after) == start + next_start {
+                        self.changed.push(Changed {
+                            column: differs_in, at: value_at - start, after: after - start, start: value_start, end: value_end,
+                        });
+                        at = next_start;
+                        continue;
+                    }
+                }
+            }
+
+            // If only the spaces after the column's value differ, the next value starts there
+            let (first, mut pos) = if differs_after_value {
+                (differs_in + 1, start + differs_at)
+            } else {
+                (differs_in, start + column_starts[differs_in])
+            };
+            let mut column = first;
+            loop {
+                pos = skip_spaces(bytes, pos);
+                if column != first && pos - start == column_starts[column] {
+                    break;
+                }
+                if column == self.columns {
+                    return Ok(false);
+                }
+                let Some((value_start, value_end, after)) = line_value(bytes, pos) else { return Ok(false) };
+                self.changed.push(Changed { column, at: pos - start, after: after - start, start: value_start, end: value_end });
+                column += 1;
+                pos = after;
+            }
+            // (Which is after the byte which differs, as that is in the first of the columns read)
+            at = pos - start;
+        }
+
+        // The row is the strings of the row above, but for the values which differ
+        // SAFETY: the thread is attached to the interpreter. The list is new, and each of its
+        //  items is set once, to an owned reference. The string above each column is in the row
+        //  above, which keeps it alive.
+        unsafe {
+            let row = ffi::PyList_New(self.columns as ffi::Py_ssize_t);
+            if row.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let strings_above = |row: *mut ffi::PyObject, above: &[Above], columns: std::ops::Range<usize>| {
+                for column in columns {
+                    ffi::Py_INCREF(above[column].string);
+                    ffi::PyList_SET_ITEM(row, column as ffi::Py_ssize_t, above[column].string);
+                }
+            };
+            let mut next = 0;
+            // The columns in a row whose values start in different places from the ones above
+            //  them: the first and last, and the part of the line in which they start or started
+            let mut moved: Option<(usize, usize, usize, usize)> = None;
+            for &Changed { column, at, after, start: value_start, end: value_end } in &self.changed {
+                strings_above(row, &self.above, next..column);
+                next = column + 1;
+                let string = if value_end - value_start > StringCache::MAX_LEN {
+                    self.above[column].key = Self::LONG_KEY;
+                    self.above_long[column] = TokenValue { start: value_start, end: value_end };
+                    PyString::new(py, &data[value_start..value_end]).into_ptr()
+                } else {
+                    let key = match bytes.get(value_start..value_start + 16) {
+                        Some(following) => StringCache::key_within(following.try_into().unwrap(), value_end - value_start),
+                        None => StringCache::key(&bytes[value_start..value_end]),
+                    };
+                    self.above[column].key = key;
+                    cache.get_keyed(py, key, data, value_start, value_end).into_ptr()
+                };
+                self.above[column].string = string;
+                ffi::PyList_SET_ITEM(row, column as ffi::Py_ssize_t, string);
+
+                // The value may start and end in different places from the one above it
+                self.line.column_ends[column] = after;
+                let was_at = self.line.column_starts[column];
+                if column != 0 && at != was_at {
+                    self.line.column_starts[column] = at;
+                    let (from, to) = (at.min(was_at), at.max(was_at));
+                    moved = Some(match moved {
+                        Some((first, last, moved_from, moved_to)) if last + 1 == column => {
+                            (first, column, moved_from.min(from), moved_to.max(to))
+                        }
+                        Some((first, last, moved_from, moved_to)) => {
+                            self.line.columns_moved(first, last, moved_from, moved_to);
+                            (column, column, from, to)
+                        }
+                        None => (column, column, from, to),
+                    });
+                }
+            }
+            if let Some((first, last, moved_from, moved_to)) = moved {
+                self.line.columns_moved(first, last, moved_from, moved_to);
+            }
+            strings_above(row, &self.above, next..self.columns);
+            self.rows.push(row);
+        }
+        self.line.last = match self.changed.last() {
+            Some(changed) if changed.column + 1 == self.columns => (changed.start, changed.end),
+            _ => (self.line.last.0 + len, self.line.last.1 + len),
+        };
+        self.line.start = start;
+        Ok(true)
+    }
+
+    /// Move the complete rows into a Python list.
+    fn take<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        // SAFETY: the list is new, and each of its items is set once, to an owned reference
+        unsafe {
+            let list = Bound::from_owned_ptr_or_err(py, ffi::PyList_New(self.rows.len() as ffi::Py_ssize_t))?;
+            for (index, row) in self.rows.drain(..).enumerate() {
+                ffi::PyList_SET_ITEM(list.as_ptr(), index as ffi::Py_ssize_t, row);
+            }
+            Ok(list.cast_into_unchecked())
+        }
+    }
+}
+
+/// Where the spaces from `pos` end. There must be something other than a space after them.
+#[inline(always)]
+fn skip_spaces(bytes: &[u8], mut pos: usize) -> usize {
+    // There are a different number of spaces each time, which is found without a branch on each
+    while let Some(word) = bytes.get(pos..pos + 8) {
+        let not_spaces = u64::from_le_bytes(word.try_into().unwrap()) ^ (u64::MAX / 0xFF * b' ' as u64);
+        if not_spaces != 0 {
+            return pos + not_spaces.trailing_zeros() as usize / 8;
+        }
+        pos += 8;
+    }
+    while bytes[pos] == b' ' {
+        pos += 1;
+    }
+    pos
+}
+
+/// The value which starts at `start`, in a line being read by LoopRows::read_line(). Returns
+/// where its text is and where the value ends, if it is a value which can be read without the
+/// tokenizer: not a keyword, a comment, or anything else which is not simply a value, and
+/// followed by a space or by a newline.
+#[inline(always)]
+fn line_value(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    let first = bytes[start];
+    if first == b'\'' || first == b'"' {
+        // A quoted value ends at the first quote which is followed by whitespace
+        let mut pos = start + 1;
+        loop {
+            let byte = *bytes.get(pos)?;
+            pos += 1;
+            if byte == b'\n' {
+                return None;
+            }
+            if byte == first {
+                match *bytes.get(pos)? {
+                    b' ' | b'\n' => break,
+                    // Other whitespace, or what may be Unicode whitespace, is for the tokenizer
+                    after if scan::stops_token(after) => return None,
+                    _ => {}
+                }
+            }
+        }
+        let (text_start, text_end) = (start + 1, pos - 1);
+        // An empty value, and a quoted stop_, are for the tokenizer and what follows it
+        if text_start == text_end || (text_end - text_start == 5 && bytes[text_end - 1] == b'_') {
+            return None;
+        }
+        Some((text_start, text_end, pos))
+    } else {
+        let flags = scan::TOKEN_START[first as usize];
+        if flags & (scan::START_SPECIAL | scan::START_UNDERSCORE) != 0 {
+            return None;
+        }
+        // Most values are shorter than a word, in which the first byte which could end a value
+        //  is found at once: one which is not a printable ASCII character
+        const ONES: u64 = u64::MAX / 0xFF;
+        let mut end = start;
+        while let Some(word) = bytes.get(end..end + 8) {
+            let word = u64::from_le_bytes(word.try_into().unwrap());
+            // Bytes less than 0x21 (the lowest of them exactly), and bytes of 0x80 and above
+            let stops = ((word.wrapping_sub(ONES * 0x21) & !word) | word) & (ONES * 0x80);
+            if stops != 0 {
+                end += stops.trailing_zeros() as usize / 8;
+                break;
+            }
+            end += 8;
+        }
+        loop {
+            let byte = *bytes.get(end)?;
+            if byte <= b' ' || byte >= 0x80 {
+                // Other whitespace, a control character, or what may be Unicode whitespace is
+                //  for the tokenizer
+                if byte != b' ' && byte != b'\n' {
+                    return None;
+                }
+                break;
+            }
+            end += 1;
+        }
+        // Every keyword ends with an underscore
+        if end == start || (flags & scan::START_KEYWORD != 0 && bytes[end - 1] == b'_') {
+            return None;
+        }
+        Some((start, end, end))
+    }
+}
+
+impl Drop for LoopRows {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A set of names - of tags, which split_simple_tag() accepted - compared as Python compares
+/// their str.lower(): as these are ASCII, without regard to the case of their letters.
+///
+/// A saveframe or loop has few enough tags that looking through a hash of each is quicker than
+/// a hash table, which is only built for one with a great many.
+struct NameSet {
+    /// A hash of each name, and where the name is in the data
+    hashes: Vec<u64>,
+    spans: Vec<(usize, usize)>,
+    /// The names in lowercase, once there are more than LINEAR_MAX
+    table: HashSet<Vec<u8>>,
+}
+
+impl NameSet {
+    const LINEAR_MAX: usize = 128;
+
+    fn new() -> Self {
+        NameSet { hashes: Vec::new(), spans: Vec::new(), table: HashSet::new() }
+    }
+
+    fn clear(&mut self) {
+        self.hashes.clear();
+        self.spans.clear();
+        self.table.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// A hash which names differing only in the case of their letters share
+    fn hash(name: &[u8]) -> u64 {
+        // Setting this bit turns an uppercase letter into its lowercase
+        const LOWER: u64 = 0x2020_2020_2020_2020;
+        let mut hash = name.len() as u64;
+        let mut chunks = name.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap()) | LOWER;
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        let mut last = [0u8; 8];
+        last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        (hash.rotate_left(5) ^ (u64::from_le_bytes(last) | LOWER)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// Add the name `data[start..end]`. Returns false, without adding it, if the set has it.
+    fn insert(&mut self, data: &[u8], start: usize, end: usize) -> bool {
+        let name = &data[start..end];
+        if self.spans.len() < Self::LINEAR_MAX {
+            let hash = Self::hash(name);
+            for (other_hash, &(other_start, other_end)) in self.hashes.iter().zip(&self.spans) {
+                if *other_hash == hash && data[other_start..other_end].eq_ignore_ascii_case(name) {
+                    return false;
+                }
+            }
+            self.hashes.push(hash);
+        } else {
+            if self.table.is_empty() {
+                self.table.extend(self.spans.iter().map(|&(start, end)| data[start..end].to_ascii_lowercase()));
+            }
+            if !self.table.insert(name.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        self.spans.push((start, end));
+        true
+    }
 }
 
 struct ParserContext<'a> {
@@ -492,23 +1183,20 @@ struct ParserContext<'a> {
     entry: Py<PyAny>,
     current_saveframe: Option<Py<PyAny>>,
     current_loop: Option<Py<PyAny>>,
-    loop_data: Vec<TokenValue>,  // Store indices instead of materialized strings
+    /// The rows of the loop being read
+    rows: LoopRows,
     /// The text of the tokens which had to be changed, which TokenValues can refer to
     rewritten: String,
-    seen_data: bool,
     in_loop: bool,
-    _source: String,
     raise_parse_warnings: bool,
     _convert_data_types: bool,
     _schema: Option<Py<PyAny>>,
-    saveframe_class: Py<PyAny>,
-    loop_class: Py<PyAny>,
-    source_dict: Py<PyAny>,
+    /// Saveframe._for_parser and Loop._for_parser, which create the objects to read into
+    new_saveframe: Py<PyAny>,
+    new_loop: Py<PyAny>,
+    source: Py<PyString>,
     add_tags_kwargs: Py<PyAny>,
     add_data_kwargs: Py<PyAny>,
-    // Loop pre-allocation tracking by loop type
-    loop_statistics: std::collections::HashMap<String, LoopStatistics>,
-    current_loop_type: Option<String>,
     current_loop_tags_len: usize,
     warned_unusual_whitespace: bool,
     // The entry's saveframe list, and the names of the saveframes in it. Saveframes are
@@ -524,7 +1212,9 @@ struct ParserContext<'a> {
     sf_fast_path: bool,
     sf_name: String,
     sf_tag_prefix: Option<String>,
-    sf_tags_lc: HashSet<String>,
+    sf_tags: NameSet,
+    // The tags of the loop being read
+    loop_tags: NameSet,
     // The lowercased categories of the current saveframe's loops, for the duplicate check
     //  Saveframe.add_loop() would make. Its check builds Saveframe.loop_dict, a dictionary of
     //  every loop in the saveframe - O(n^2) over a saveframe with many loops.
@@ -537,13 +1227,12 @@ impl<'a> ParserContext<'a> {
            convert_data_types: bool, schema: Option<Py<PyAny>>, tokenizer: TokenizerState<'a>) -> PyResult<Self> {
         // Cache module/class lookups at initialization
         let saveframe_mod = py.import("pynmrstar.saveframe")?;
-        let saveframe_class = saveframe_mod.getattr("Saveframe")?.into();
+        let new_saveframe = saveframe_mod.getattr("Saveframe")?.getattr("_for_parser")?.into();
 
         let loop_mod = py.import("pynmrstar.loop")?;
-        let loop_class = loop_mod.getattr("Loop")?.into();
+        let new_loop = loop_mod.getattr("Loop")?.getattr("_for_parser")?.into();
 
         // Pre-create reusable dictionaries for kwargs
-        let source_dict = [("source", source.as_str())].into_py_dict(py)?.into();
 
         let add_tags_kwargs = if let Some(schema) = &schema {
             [
@@ -598,7 +1287,8 @@ impl<'a> ParserContext<'a> {
             sf_fast_path: false,
             sf_name: String::new(),
             sf_tag_prefix: None,
-            sf_tags_lc: HashSet::new(),
+            sf_tags: NameSet::new(),
+            loop_tags: NameSet::new(),
             sf_loop_categories: HashSet::new(),
             string_cache: StringCache::new(tokenizer.full_data.len()),
             tokenizer,
@@ -609,21 +1299,17 @@ impl<'a> ParserContext<'a> {
             entry,
             current_saveframe: None,
             current_loop: None,
-            loop_data: Vec::new(),
+            rows: LoopRows::new(),
             rewritten: String::new(),
-            seen_data: false,
             in_loop: false,
-            _source: source,
+            source: PyString::new(py, &source).unbind(),
             raise_parse_warnings,
             _convert_data_types: convert_data_types,
             _schema: schema,
-            saveframe_class,
-            loop_class,
-            source_dict,
+            new_saveframe,
+            new_loop,
             add_tags_kwargs,
             add_data_kwargs,
-            loop_statistics: std::collections::HashMap::new(),
-            current_loop_type: None,
             current_loop_tags_len: 0,
             warned_unusual_whitespace: false,
         })
@@ -830,16 +1516,11 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             return Err(ctx.raise_error("The save_ keyword may not be quoted or semicolon-delimited."));
         }
 
-        // Create new saveframe using cached class
-        let saveframe_name = &token[5..];
-        let saveframe = ctx.saveframe_class.bind(py).call_method(
-            "from_scratch",
-            (saveframe_name,),
-            Some(ctx.source_dict.bind(py).cast()?)
-        )?;
+        // Create the saveframe, as Saveframe.from_scratch() would
+        let name = token[5..].to_string();
+        let saveframe = ctx.new_saveframe.bind(py).call1((name.as_str(), ctx.source.bind(py)))?;
 
         // Equivalent to Entry.add_saveframe(), with the duplicate name check done in O(1)
-        let name: String = saveframe.getattr("name")?.extract()?;
         if ctx.saveframe_names.contains(&name) {
             return Err(PyValueError::new_err(format!(
                 "Cannot add a saveframe with name '{}' since a saveframe with that name already exists in the entry.",
@@ -854,7 +1535,7 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
         ctx.sf_fast_path = !ctx._convert_data_types && ctx.null_tag_names.is_some();
         ctx.sf_name = name;
         ctx.sf_tag_prefix = None;
-        ctx.sf_tags_lc.clear();
+        ctx.sf_tags.clear();
         ctx.sf_loop_categories.clear();
 
         // Parse saveframe body
@@ -870,12 +1551,23 @@ fn parse_entry_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 /// with '_', exactly one '.', and a tag name which is not null-equivalent. Returns the position
 /// of the '.'.
 fn split_simple_tag(tag: &str, null_tag_names: &[String]) -> Option<usize> {
-    if !tag.starts_with('_') || !tag.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+    let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'_') {
         return None;
     }
-    let dot = tag.find('.')?;
+    let (mut printable, mut dots, mut dot) = (true, 0usize, 0usize);
+    for (index, &byte) in bytes.iter().enumerate() {
+        printable &= (0x21..=0x7E).contains(&byte);
+        if byte == b'.' {
+            dots += 1;
+            dot = index;
+        }
+    }
+    if !printable || dots != 1 {
+        return None;
+    }
     let name = &tag[dot + 1..];
-    if name.is_empty() || name.contains('.') || null_tag_names.iter().any(|null| null == name) {
+    if name.is_empty() || null_tag_names.iter().any(|null| null == name) {
         return None;
     }
     Some(dot)
@@ -886,38 +1578,40 @@ fn split_simple_tag(tag: &str, null_tag_names: &[String]) -> Option<usize> {
 /// category and no duplicates. The result is the same: the category is set from the first tag,
 /// and the tag names are stored without it.
 ///
-/// Returns false, having changed nothing, if any tag needs the full handling of Loop.add_tag() -
-/// which includes every tag it would reject, so errors are always raised by Python.
-fn add_loop_tags_fast(py: Python, ctx: &ParserContext, loop_obj: &Py<PyAny>, tags: &[(TokenValue, usize)]) -> PyResult<bool> {
-    let Some(null_tag_names) = &ctx.null_tag_names else { return Ok(false) };
-    let full_data = &ctx.tokenizer.full_data;
+/// Returns where the category is in the data. Returns None, having changed nothing, if any tag
+/// needs the full handling of Loop.add_tag() - which includes every tag it would reject, so
+/// errors are always raised by Python.
+fn add_loop_tags_fast(py: Python, ctx: &mut ParserContext, tags: &[(TokenValue, usize)]) -> PyResult<Option<(usize, usize)>> {
+    let ParserContext { tokenizer, null_tag_names, loop_tags, string_cache, current_loop, .. } = ctx;
+    let Some(null_tag_names) = null_tag_names else { return Ok(None) };
+    let data: &str = &tokenizer.full_data;
 
-    let mut category: Option<&str> = None;
-    let mut names: Vec<&str> = Vec::with_capacity(tags.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(tags.len());
+    let mut category: Option<(usize, usize)> = None;
+    loop_tags.clear();
     for (tag, _) in tags {
         if tag.is_rewritten() {
-            return Ok(false);
+            return Ok(None);
         }
-        let tag = tag.as_str(full_data, "");
-        let Some(dot) = split_simple_tag(tag, null_tag_names) else { return Ok(false) };
-        let (tag_category, name) = (&tag[..dot], &tag[dot + 1..]);
+        let Some(dot) = split_simple_tag(tag.as_str(data, ""), null_tag_names) else { return Ok(None) };
+        let tag_category = (tag.start, tag.start + dot);
         match category {
             None => category = Some(tag_category),
-            Some(c) if !c.eq_ignore_ascii_case(tag_category) => return Ok(false),
+            Some((start, end)) if !data[start..end].eq_ignore_ascii_case(&data[tag_category.0..tag_category.1]) => return Ok(None),
             _ => {}
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Ok(false);
+        if !loop_tags.insert(data.as_bytes(), tag.start + dot + 1, tag.end) {
+            return Ok(None);
         }
-        names.push(name);
     }
+    let Some((start, end)) = category else { return Ok(None) };
 
-    let loop_obj = loop_obj.bind(py);
-    loop_obj.setattr(intern!(py, "category"), category)?;
-    loop_obj.setattr(intern!(py, "_tags"), PyList::new(py, names)?)?;
+    // The category is one its setter would accept, so it is stored as the setter would store it
+    let loop_obj = current_loop.as_ref().unwrap().bind(py);
+    let names = PyList::new(py, loop_tags.spans.iter().map(|&(start, end)| string_cache.get(py, &data[start..end])))?;
+    loop_obj.setattr(intern!(py, "_category"), &data[start..end])?;
+    loop_obj.setattr(intern!(py, "_tags"), names)?;
     loop_obj.setattr(intern!(py, "_lc_tags_cache"), py.None())?;
-    Ok(true)
+    Ok(category)
 }
 
 /// Add a batch of tags to the current saveframe directly, rather than through
@@ -930,18 +1624,21 @@ fn add_loop_tags_fast(py: Python, ctx: &ParserContext, loop_obj: &Py<PyAny>, tag
 /// Saveframe.add_tag() - which includes every tag it would reject or warn about, so those are
 /// always handled by Python. The rest of the saveframe's tags then go through Python as well.
 fn add_saveframe_tags_fast(py: Python, ctx: &mut ParserContext, pending: &[(TokenValue, TokenValue, usize)]) -> PyResult<bool> {
-    if !ctx.sf_fast_path {
+    let ParserContext {
+        tokenizer, rewritten, string_cache, null_tag_names, current_saveframe,
+        sf_fast_path, sf_name, sf_tag_prefix, sf_tags, ..
+    } = ctx;
+    if !*sf_fast_path {
         return Ok(false);
     }
-    let full_data = &ctx.tokenizer.full_data;
-    let rewritten = &ctx.rewritten;
-    let cache = &mut ctx.string_cache;
-    let null_tag_names = ctx.null_tag_names.as_deref().unwrap_or(&[]);
+    let data: &str = &tokenizer.full_data;
+    let rewritten: &str = rewritten;
+    let null_tag_names = null_tag_names.as_deref().unwrap_or(&[]);
 
-    // Check every tag before changing anything
-    let mut prefix: Option<&str> = ctx.sf_tag_prefix.as_deref();
-    let mut names: Vec<&str> = Vec::with_capacity(pending.len());
-    let mut lc_names: Vec<String> = Vec::with_capacity(pending.len());
+    // Check every tag before changing anything but the set of names, which is not used
+    //  again for this saveframe if any tag is not accepted
+    let first_name = sf_tags.len();
+    let mut prefix: Option<&str> = sf_tag_prefix.as_deref();
     let mut category_value: Option<TokenValue> = None;
     let mut accepted = true;
     for (tag, value, _) in pending {
@@ -949,52 +1646,49 @@ fn add_saveframe_tags_fast(py: Python, ctx: &mut ParserContext, pending: &[(Toke
             accepted = false;
             break;
         }
-        let tag = tag.as_str(full_data, rewritten);
-        let Some(dot) = split_simple_tag(tag, null_tag_names) else { accepted = false; break };
-        let (tag_prefix, name) = (&tag[..dot], &tag[dot + 1..]);
+        let text = tag.as_str(data, rewritten);
+        let Some(dot) = split_simple_tag(text, null_tag_names) else { accepted = false; break };
+        let (tag_prefix, name) = (&text[..dot], &text[dot + 1..]);
         match prefix {
             None => prefix = Some(tag_prefix),
             Some(p) if p != tag_prefix => { accepted = false; break }
             _ => {}
         }
-        let lc_name = name.to_ascii_lowercase();
-        if ctx.sf_tags_lc.contains(&lc_name) || lc_names.contains(&lc_name) {
+        if !sf_tags.insert(data.as_bytes(), tag.start + dot + 1, tag.end) {
             accepted = false;
             break;
         }
-        if lc_name == "sf_framecode" && value.as_str(full_data, rewritten) != ctx.sf_name.as_str() {
+        if name.eq_ignore_ascii_case("sf_framecode") && value.as_str(data, rewritten) != sf_name.as_str() {
             accepted = false;
             break;
         }
-        if lc_name == "sf_category" {
+        if name.eq_ignore_ascii_case("sf_category") {
             category_value = Some(*value);
         }
-        names.push(name);
-        lc_names.push(lc_name);
     }
     if !accepted {
-        ctx.sf_fast_path = false;
+        *sf_fast_path = false;
         return Ok(false);
     }
 
-    let saveframe = ctx.current_saveframe.as_ref().unwrap().bind(py);
-    let new_prefix = if ctx.sf_tag_prefix.is_none() { prefix.map(str::to_string) } else { None };
+    let saveframe = current_saveframe.as_ref().unwrap().bind(py);
+    let new_prefix = if sf_tag_prefix.is_none() { prefix.map(str::to_string) } else { None };
     if let Some(new_prefix) = &new_prefix {
         saveframe.setattr(intern!(py, "tag_prefix"), new_prefix)?;
     }
     let saveframe_tags = saveframe.getattr(intern!(py, "_tags"))?.cast_into::<PyList>()?;
-    for (name, (_, value, _)) in names.iter().zip(pending) {
-        saveframe_tags.append(PyList::new(py, [PyString::new(py, name), value.to_py(py, full_data, rewritten, cache)])?)?;
+    for (&(start, end), (_, value, _)) in sf_tags.spans[first_name..].iter().zip(pending) {
+        let name = string_cache.get(py, &data[start..end]);
+        saveframe_tags.append(PyList::new(py, [name, value.to_py(py, data, rewritten, string_cache)])?)?;
     }
     if let Some(value) = category_value {
-        saveframe.setattr(intern!(py, "_category"), value.to_py(py, full_data, rewritten, cache))?;
+        saveframe.setattr(intern!(py, "_category"), value.to_py(py, data, rewritten, string_cache))?;
     }
     saveframe.setattr(intern!(py, "_lc_tags_cache"), py.None())?;
 
     if new_prefix.is_some() {
-        ctx.sf_tag_prefix = new_prefix;
+        *sf_tag_prefix = new_prefix;
     }
-    ctx.sf_tags_lc.extend(lc_names);
     Ok(true)
 }
 
@@ -1003,8 +1697,16 @@ fn flush_saveframe_tags(py: Python, ctx: &mut ParserContext, pending: &mut Vec<(
     if pending.is_empty() {
         return Ok(());
     }
+    // The buffer is kept, to be reused for the next tags
     let tags_to_add = std::mem::take(pending);
-    if add_saveframe_tags_fast(py, ctx, &tags_to_add)? {
+    let result = add_saveframe_tags(py, ctx, &tags_to_add);
+    *pending = tags_to_add;
+    pending.clear();
+    result
+}
+
+fn add_saveframe_tags(py: Python, ctx: &mut ParserContext, tags_to_add: &[(TokenValue, TokenValue, usize)]) -> PyResult<()> {
+    if add_saveframe_tags_fast(py, ctx, tags_to_add)? {
         return Ok(());
     }
 
@@ -1040,16 +1742,11 @@ fn parse_saveframe_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 return Err(ctx.raise_error("The loop_ keyword may not be quoted or semicolon-delimited."));
             }
 
-            // Create new loop using cached class
-            let new_loop = ctx.loop_class.bind(py).call_method(
-                "from_scratch",
-                (),
-                Some(ctx.source_dict.bind(py).cast()?)
-            )?;
+            // Create the loop, as Loop.from_scratch() would
+            let new_loop = ctx.new_loop.bind(py).call1((ctx.source.bind(py),))?;
 
             ctx.current_loop = Some(new_loop.into());
-            ctx.loop_data.clear();
-            ctx.seen_data = false;
+            ctx.rows.start(py, 0);
             ctx.in_loop = true;
 
             parse_loop_tags(py, ctx)?;
@@ -1062,10 +1759,15 @@ fn parse_saveframe_body(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 return Err(ctx.raise_error("The save_ keyword may not be quoted or semicolon-delimited."));
             }
 
-            // Check tag_prefix is set
+            // Check tag_prefix is set. While every tag has been added by add_saveframe_tags_fast(),
+            //  it is set if there has been one.
             let saveframe = ctx.current_saveframe.as_ref().unwrap();
-            let tag_prefix = saveframe.getattr(py, "tag_prefix")?;
-            if tag_prefix.is_none(py) {
+            let has_tag_prefix = if ctx.sf_fast_path {
+                ctx.sf_tag_prefix.is_some()
+            } else {
+                !saveframe.getattr(py, intern!(py, "tag_prefix"))?.is_none(py)
+            };
+            if !has_tag_prefix {
                 let frame_name = saveframe.getattr(py, "name")?;
                 return Err(ctx.raise_error(&format!(
                     "The tag prefix was never set! Either the saveframe had no tags, you \
@@ -1160,19 +1862,6 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 
         // Check if this is a tag
         if token.starts_with('_') && ctx.delimiter == ' ' {
-            // Extract loop type from first tag (e.g., "_Entry_author.Ordinal" -> "_Entry_author")
-            if tags.is_empty() {
-                let loop_type = if let Some(dot_pos) = token.find('.') {
-                    token[..dot_pos].to_string()
-                } else {
-                    // Tag without a dot - use the whole tag as loop type
-                    token.to_string()
-                };
-
-                // Store loop type first
-                ctx.current_loop_type = Some(loop_type);
-            }
-
             // Capture tag as TokenValue
             let tag_value = ctx.token_value();
 
@@ -1180,10 +1869,11 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             tags.push((tag_value, ctx.line_number));
         } else {
             // First non-tag token, batch add all tags to loop
+            let simple_category = if tags.is_empty() { None } else { add_loop_tags_fast(py, ctx, &tags)? };
             let loop_obj = ctx.current_loop.as_ref().unwrap();
 
             // Batch add all collected tags (materialize to strings for Python)
-            if !tags.is_empty() && !add_loop_tags_fast(py, ctx, loop_obj, &tags)? {
+            if !tags.is_empty() && simple_category.is_none() {
                 let cache = &mut ctx.string_cache;
                 let materialized = PyList::new(py, tags
                     .iter()
@@ -1195,32 +1885,11 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 }
             }
 
-            add_loop_to_saveframe(py, ctx)?;
+            add_loop_to_saveframe(py, ctx, simple_category)?;
 
-            // Preallocate loop_data Vec based on number of tags
-            // Use adaptive sizing based on loop type statistics
             let tags_len = tags.len();
             ctx.current_loop_tags_len = tags_len;
-            if tags_len > 0 {
-                let estimated_rows = if let Some(loop_type) = &ctx.current_loop_type {
-                    // Look up statistics for this specific loop type
-                    if let Some(stats) = ctx.loop_statistics.get(loop_type) {
-                        let avg_items_per_loop = stats.total_data_items / stats.loop_count;
-                        (avg_items_per_loop / tags_len).max(10) // At least 10 rows
-                    } else {
-                        // First time seeing this loop type: use reasonable default
-                        100
-                    }
-                } else {
-                    // No loop type detected (shouldn't happen): use default
-                    100
-                };
-                // Never reserve for more values than the rest of the input could hold: each
-                //  takes at least one character and a separator. Otherwise a loop with many
-                //  tags and little data reserves far more memory than the file is large.
-                let remaining = ctx.tokenizer.full_data.len().saturating_sub(ctx.tokenizer.index);
-                ctx.loop_data.reserve((tags_len * estimated_rows).min(remaining / 2));
-            }
+            ctx.rows.start(py, tags_len);
 
             // Parse loop data (without consuming current token)
             parse_loop_data(py, ctx)?;
@@ -1232,23 +1901,91 @@ fn parse_loop_tags(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
 }
 
 /// Equivalent to Saveframe.add_loop() for the current loop, with the duplicate category check
-/// done in O(1). Categories are lowercased by Python, so they match exactly as they would there.
-fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
+/// done in O(1). Categories are lowercased as Python lowercases them, so they match exactly as
+/// they would there: by Python, unless the category is one add_loop_tags_fast() set, which is
+/// ASCII, and is then given as its position in the data.
+fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext, simple_category: Option<(usize, usize)>) -> PyResult<()> {
     let loop_obj = ctx.current_loop.as_ref().unwrap().bind(py);
-    let category = loop_obj.getattr(intern!(py, "category"))?;
-    // A loop without a category is never a duplicate, as Saveframe.loop_dict leaves it out
-    if !category.is_none() {
-        let lc_category: String = category.call_method0(intern!(py, "lower"))?.extract()?;
-        if !ctx.sf_loop_categories.insert(lc_category) {
-            return Err(PyValueError::new_err(format!(
-                "You cannot have two loops with the same category in one saveframe. Category: '{}'.",
-                category.extract::<String>()?
-            )));
+    let duplicate = match simple_category {
+        Some((start, end)) => {
+            let category = &ctx.tokenizer.full_data[start..end];
+            if ctx.sf_loop_categories.insert(category.to_ascii_lowercase()) { None } else { Some(category.to_string()) }
         }
+        None => {
+            let category = loop_obj.getattr(intern!(py, "category"))?;
+            // A loop without a category is never a duplicate, as Saveframe.loop_dict leaves it out
+            if category.is_none() {
+                None
+            } else {
+                let lc_category: String = category.call_method0(intern!(py, "lower"))?.extract()?;
+                if ctx.sf_loop_categories.insert(lc_category) { None } else { Some(category.extract::<String>()?) }
+            }
+        }
+    };
+    if let Some(category) = duplicate {
+        return Err(PyValueError::new_err(format!(
+            "You cannot have two loops with the same category in one saveframe. Category: '{}'.",
+            category
+        )));
     }
     let saveframe = ctx.current_saveframe.as_ref().unwrap().bind(py);
     saveframe.getattr(intern!(py, "_loops"))?.cast_into::<PyList>()?.append(loop_obj)?;
     Ok(())
+}
+
+/// Read the values of a loop which follow the current token, for as long as they are ordinary
+/// tokens - as all but a few are - without the bookkeeping which get_token() does for each token.
+/// The first token which needs a closer look is left unread, for get_token() to return: a
+/// comment, a quoted or semicolon-delimited value, anything not ASCII, and what could be a tag
+/// or a keyword.
+fn read_ordinary_values(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
+    let ParserContext { tokenizer, rows, rewritten, string_cache, line_number, .. } = ctx;
+    let data: &str = &tokenizer.full_data;
+    let bytes = data.as_bytes();
+    // Kept in local variables, rather than in the tokenizer, for the duration of the loop
+    let mut window = tokenizer.window;
+    let (mut pos, mut line) = (tokenizer.index, tokenizer.line_no);
+    let mut last: Option<(usize, usize, usize)> = None;
+
+    let result = loop {
+        let Some((start, end, flags)) = scan::next_ordinary(bytes, &mut window, &mut pos, &mut line) else {
+            break Ok(());
+        };
+        // Every keyword ends with an underscore
+        if flags != 0 && (flags & scan::START_UNDERSCORE != 0 || bytes[end - 1] == b'_') {
+            pos = start;
+            break Ok(());
+        }
+        if let Err(error) = rows.push_ordinary(py, data, rewritten, start, end, string_cache) {
+            break Err(error);
+        }
+        last = Some((start, end, line));
+
+        // If that completed a row which is the whole of a line, the lines which follow are
+        //  probably laid out as it is, and can be read by comparing each with the one above it
+        if rows.column == 0 && rows.line_attempts > 0 && rows.rows.len() >= rows.line_after {
+            match rows.read_lines(py, data, start, end, string_cache) {
+                Ok(0) => {}
+                Ok(lines) => {
+                    line += lines;
+                    // The newline of the last line is still to be passed
+                    pos = rows.line.start + rows.line.len - 1;
+                    last = Some((rows.line.last.0, rows.line.last.1, line));
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    };
+
+    tokenizer.window = window;
+    tokenizer.index = pos;
+    tokenizer.line_no = line;
+    if let Some((start, end, line)) = last {
+        // What reading the last of the values with get_token() would have left behind
+        rows.last = Some(TokenValue { start, end });
+        *line_number = tokenizer.source_line(line + 1);
+    }
+    result
 }
 
 fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
@@ -1281,7 +2018,7 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                 }
             }
 
-            if !ctx.seen_data {
+            if !ctx.rows.has_values() {
                 if ctx.raise_parse_warnings {
                     return Err(ctx.raise_error("Loop with no data."));
                 } else {
@@ -1293,10 +2030,8 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             }
 
             // Add data to loop
-            if !ctx.loop_data.is_empty() {
-                // usize::is_multiple_of() would need Rust 1.87, raising the minimum for building from the sdist
-                #[allow(clippy::manual_is_multiple_of)]
-                if ctx.loop_data.len() % tags_len != 0 {
+            if ctx.rows.has_values() {
+                if ctx.rows.column != 0 {
                     let category = loop_obj.getattr(py, "category")?;
                     return Err(ctx.raise_error(&format!(
                         "The loop being parsed, '{}' does not have the expected number of data elements. \
@@ -1306,66 +2041,28 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                     )));
                 }
 
-                // Materialize TokenValues into Python strings only when passing to Python, as rows.
-                //  loop_data is cleared rather than taken below, so its buffer is reused by every loop.
-                let data_items_count = ctx.loop_data.len();
-                let full_data = &ctx.tokenizer.full_data;
-                let rewritten = &ctx.rewritten;
-                let cache = &mut ctx.string_cache;
-                // The text and string of the value above, in each column. Most values are the same
-                //  as the one above them, and comparing with it is cheaper than the cache.
-                let mut above: Vec<Option<(&str, Bound<PyString>)>> = vec![None; tags_len];
-                let rows = ctx.loop_data.chunks_exact(tags_len).map(|row| {
-                    PyList::new(py, row.iter().zip(above.iter_mut()).map(|(tv, above)| {
-                        let text = tv.as_str(full_data, rewritten);
-                        match above {
-                            Some((above_text, string)) if *above_text == text => string.clone(),
-                            _ => {
-                                let string = cache.get(py, text);
-                                *above = Some((text, string.clone()));
-                                string
-                            }
-                        }
-                    }))
-                });
-
                 // Unless the values need converting, the rows are added just as Loop.add_data() would
+                let rows = ctx.rows.take(py)?;
                 let loop_data = loop_obj.getattr(py, intern!(py, "data"))?.into_bound(py);
                 match loop_data.cast_exact::<PyList>() {
                     Ok(loop_data) if !ctx._convert_data_types => {
-                        for row in rows {
-                            loop_data.append(row?)?;
+                        if loop_data.is_empty() {
+                            // The loop was created to be read into, so nothing else has its (empty) list
+                            loop_obj.setattr(py, intern!(py, "data"), rows)?;
+                        } else {
+                            for row in rows.iter() {
+                                loop_data.append(row)?;
+                            }
                         }
                     }
                     _ => {
-                        let rows = PyList::new(py, rows.collect::<PyResult<Vec<_>>>()?)?;
                         loop_obj.call_method(py, "add_data", (rows,), Some(ctx.add_data_kwargs.bind(py).cast()?))?;
                     }
                 }
-
-                // Track statistics for adaptive pre-allocation by loop type
-                if let Some(loop_type) = &ctx.current_loop_type {
-                    let stats = ctx.loop_statistics.entry(loop_type.clone()).or_insert(LoopStatistics {
-                        total_data_items: 0,
-                        loop_count: 0,
-                    });
-                    stats.total_data_items += data_items_count;
-                    stats.loop_count += 1;
-                }
-            } else {
-                // Track empty loops too (for accurate statistics)
-                if let Some(loop_type) = &ctx.current_loop_type {
-                    let stats = ctx.loop_statistics.entry(loop_type.clone()).or_insert(LoopStatistics {
-                        total_data_items: 0,
-                        loop_count: 0,
-                    });
-                    stats.loop_count += 1;
-                }
             }
 
-            ctx.loop_data.clear();
+            ctx.rows.start(py, 0);
             ctx.current_loop = None;
-            ctx.current_loop_type = None;
             ctx.current_loop_tags_len = 0;
             ctx.in_loop = false;
             break;
@@ -1398,18 +2095,19 @@ fn parse_loop_data(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
                     token
                 );
 
-                if !ctx.loop_data.is_empty() {
-                    let last_value = ctx.loop_data.last().unwrap().as_str(&ctx.tokenizer.full_data, &ctx.rewritten);
+                if let Some(last) = ctx.rows.last {
+                    let last_value = last.as_str(&ctx.tokenizer.full_data, &ctx.rewritten);
                     error.push_str(&format!(" Last loop data element parsed: '{}'.", last_value));
                 }
 
                 return Err(ctx.raise_error(&error));
             }
 
-            // Store token as indices or materialized string
             let token_value = ctx.token_value();
-            ctx.loop_data.push(token_value);
-            ctx.seen_data = true;
+            ctx.rows.push_value(py, token_value, &ctx.tokenizer.full_data, &ctx.rewritten, &mut ctx.string_cache)?;
+
+            // The values which follow this one are nearly all ordinary tokens
+            read_ordinary_values(py, ctx)?;
         }
 
         // Get next token
@@ -1437,12 +2135,10 @@ pub fn parse(
     // Convert to PyObject if Some
     let schema = schema.map(|s| s.clone().into());
 
-    // Preprocess data (same as Python's Parser.load_data)
-    // Fix DOS line endings
-    // The data is borrowed from Python, and only copied if it needs changing
-    let data = if data.contains('\r') { Cow::Owned(data.replace("\r\n", "\n").replace("\r", "\n")) } else { Cow::Borrowed(data) };
-    // Change '\n; data ' started multi-lines to '\n;\ndata'
-    let (data, inserted_lines) = fix_multiline_semicolons(data);
+    // Preprocess data (same as Python's Parser.load_data): fix DOS line endings, and change
+    //  '\n; data ' started multi-lines to '\n;\ndata'. The data is borrowed from Python, and only
+    //  copied if it needs changing.
+    let (data, inserted_lines) = normalize(data);
 
     // Create tokenizer and load data
     let mut tokenizer = TokenizerState::new();
@@ -1474,6 +2170,8 @@ mod tests {
                 let expected = (u64::from_le_bytes(packed[..8].try_into().unwrap()),
                                 u64::from_le_bytes(packed[8..].try_into().unwrap()));
                 assert_eq!(StringCache::key(token), expected, "start {} len {}", start, len);
+                let following: &[u8; 16] = data[start..start + 16].try_into().unwrap();
+                assert_eq!(StringCache::key_within(following, len), expected, "start {} len {}", start, len);
             }
         }
     }

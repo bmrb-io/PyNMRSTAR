@@ -198,35 +198,35 @@ def _interpret_file_text(the_file: Union[str, Path, IO]) -> str:
     if hasattr(the_file, 'read'):
         read_data: Union[bytes, str] = the_file.read()
         if type(read_data) == bytes:
-            buffer: BytesIO = BytesIO(read_data)
+            contents: bytes = read_data
         elif type(read_data) == str:
-            buffer = BytesIO(read_data.encode())
+            contents = read_data.encode()
         else:
             raise IOError("What did your file object return when .read() was called on it?")
     elif isinstance(the_file, str):
         if the_file.startswith("http://") or the_file.startswith("https://") or the_file.startswith("ftp://"):
-            buffer = BytesIO(_get_url_reliably(the_file, raw=True, retries=0))
+            contents = _get_url_reliably(the_file, raw=True, retries=0)
         else:
             with open(the_file, 'rb') as read_file:
-                buffer = BytesIO(read_file.read())
+                contents = read_file.read()
     elif isinstance(the_file, Path):
         with open(str(the_file), 'rb') as read_file:
-            buffer = BytesIO(read_file.read())
+            contents = read_file.read()
     else:
         raise ValueError("Cannot figure out how to interpret the file you passed.")
 
-    # Decompress the buffer if we are looking at a gzipped file
-    try:
-        gzip_buffer = GzipFile(fileobj=buffer)
-        gzip_buffer.readline()
-        gzip_buffer.seek(0)
-        buffer = BytesIO(gzip_buffer.read())
-    # Apparently we are not looking at a gzipped file
-    except (IOError, AttributeError, UnicodeDecodeError):
-        pass
+    # Decompress the contents if we are looking at a gzipped file, which always starts with these bytes
+    if contents[:2] == b'\x1f\x8b':
+        try:
+            gzip_buffer = GzipFile(fileobj=BytesIO(contents))
+            gzip_buffer.readline()
+            gzip_buffer.seek(0)
+            contents = gzip_buffer.read()
+        # Apparently we are not looking at a gzipped file
+        except (IOError, AttributeError, UnicodeDecodeError):
+            pass
 
-    buffer.seek(0)
-    text = buffer.read().decode()
+    text = contents.decode()
     # Searching for a single character is much faster than replace() scanning the text twice
     if '\r' in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")

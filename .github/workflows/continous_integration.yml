@@ -62,3 +62,31 @@ jobs:
         run: python3 -c "import sys, pynmrstar; assert not sys._is_gil_enabled(), 'importing pynmrstar enabled the GIL'"
       - name: Run tests
         run: python3 -m pynmrstar.unit_tests
+
+  # The tests of the Rust code itself, which among other things compare the SIMD code
+  #  each architecture uses (SSE2 on Intel, NEON on ARM) with the portable code
+  rust_tests:
+    name: Rust tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@v4
+      # The tests are linked with Python, though they don't run any
+      - name: Setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Run tests
+        run: cargo test --release
+      # The code used where there is no SIMD implementation, or on a Python whose lists and
+      #  strings can't be read and written in place
+      - name: Run tests of the portable code
+        run: cargo test --release
+        env:
+          RUSTFLAGS: --cfg pynmrstar_portable

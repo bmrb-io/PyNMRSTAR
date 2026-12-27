@@ -11,12 +11,10 @@ WARNINGS:
    Attempting to use both will cause an issue since boolean True == 1 in python
    and False == 0.
 
- * You must call utils.quote_value.clear_cache() after changing the
-   STR_CONVERSION_DICT or else your changes won't take effect due to caching!
-
-   The only exception is if you set STR_CONVERSION_DICT before performing any
-   actions which would call quote_value() - which include calling __str__ or
-   format() on Entry, Saveframe, and Loop objects.
+ * utils.quote_value() no longer caches what it returns (it did up to version
+   3.6.3), so a change to STR_CONVERSION_DICT takes effect right away. Calling
+   utils.quote_value.cache_clear() after changing it is no longer needed, and
+   is deprecated.
 """
 
 NULL_VALUES = ['', ".", "?", None]
