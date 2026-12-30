@@ -688,13 +688,14 @@ impl LoopRows {
         self.column != 0 || !self.rows.is_empty()
     }
 
-    /// Add the next value: an ordinary token, `data[start..end]`.
+    /// Add the next value: an ordinary token, `data[start..end]`. The value above it may be one whose
+    /// text is in `rewritten`.
     #[inline(always)]
-    fn push_ordinary(&mut self, py: Python, data: &str, start: usize, end: usize, cache: &mut StringCache) -> PyResult<()> {
+    fn push_ordinary(&mut self, py: Python, data: &str, rewritten: &str, start: usize, end: usize, cache: &mut StringCache) -> PyResult<()> {
         let bytes = data.as_bytes();
         let len = end - start;
         if len > StringCache::MAX_LEN || bytes.len() - start < 16 {
-            return self.push_value(py, TokenValue { start, end }, data, "", cache);
+            return self.push_value(py, TokenValue { start, end }, data, rewritten, cache);
         }
         let key = StringCache::key_within(bytes[start..start + 16].try_into().unwrap(), len);
         let above = &mut self.above[self.column];
@@ -1938,7 +1939,7 @@ fn add_loop_to_saveframe(py: Python, ctx: &mut ParserContext, simple_category: O
 /// comment, a quoted or semicolon-delimited value, anything not ASCII, and what could be a tag
 /// or a keyword.
 fn read_ordinary_values(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
-    let ParserContext { tokenizer, rows, string_cache, line_number, .. } = ctx;
+    let ParserContext { tokenizer, rows, rewritten, string_cache, line_number, .. } = ctx;
     let data: &str = &tokenizer.full_data;
     let bytes = data.as_bytes();
     // Kept in local variables, rather than in the tokenizer, for the duration of the loop
@@ -1955,7 +1956,7 @@ fn read_ordinary_values(py: Python, ctx: &mut ParserContext) -> PyResult<()> {
             pos = start;
             break Ok(());
         }
-        if let Err(error) = rows.push_ordinary(py, data, start, end, string_cache) {
+        if let Err(error) = rows.push_ordinary(py, data, rewritten, start, end, string_cache) {
             break Err(error);
         }
         last = Some((start, end, line));

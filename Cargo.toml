@@ -8,7 +8,10 @@ name = "pynmrstar_parser"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module"] }
+# PyO3's extension-module feature is left off, because it stops "cargo test" from linking with
+#  Python, which the tests need. Maturin (1.9.4+) sets PYO3_BUILD_EXTENSION_MODULE when it builds
+#  the extension, which does the same thing for that build alone.
+pyo3 = "0.29"
 memchr = "2"
 
 [build-dependencies]
