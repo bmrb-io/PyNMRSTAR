@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import logging
 import os
 import random
 import unittest
@@ -1470,9 +1471,9 @@ class TestEntry(unittest.TestCase):
         loop.remove_tag([_ for _ in loop.tags if _ in ('Entry_ID', 'Assigned_chem_shift_list_ID')])
         loop.data[4].pop()
         # It is raised before the references are gone through, which is what logs warnings
-        with mock.patch('pynmrstar.entry.logger') as logger:
+        with mock.patch.object(logging.getLogger('pynmrstar'), 'warning') as warning:
             self.assertRaises(IndexError, self.file_entry.normalize)
-        logger.warning.assert_not_called()
+        warning.assert_not_called()
 
     def test_from_database_convert_data_types(self):
         """ The types are those which reading the same entry from a file gives. """
