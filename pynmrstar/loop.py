@@ -9,7 +9,7 @@ from typing import TextIO, BinaryIO, Union, List, Optional, Any, Dict, Callable,
 import pynmrstar_parser
 
 from pynmrstar import definitions, utils, entry as entry_mod, parser
-from pynmrstar._internal import _json_serialize, _interpret_file, _non_ascii_error
+from pynmrstar._internal import _distinct_text, _json_serialize, _interpret_file, _non_ascii_error
 from pynmrstar._types import DataInput
 from pynmrstar.exceptions import InvalidStateError, ParsingError
 from pynmrstar.schema import Schema
@@ -412,19 +412,9 @@ class Loop(object):
         if not category.endswith("."):
             category = category + "."
 
-        tags = []
-
-        for item in schema.schema_order:
-            # The tag is in the loop
-            if item.lower().startswith(category.lower()):
-
-                # Unconditional add
-                if all_tags:
-                    tags.append(item)
-                # Conditional add
-                else:
-                    if schema.schema[item.lower()]["public"] != "I":
-                        tags.append(item)
+        tags = schema._tags_with_prefix(category)
+        if not all_tags:
+            tags = [tag for tag in tags if schema.schema[tag.lower()]["public"] != "I"]
         if len(tags) == 0:
             raise InvalidStateError(f"The tag prefix '{category}' has no corresponding tags in the dictionary.")
 
@@ -446,6 +436,20 @@ class Loop(object):
                                             f"row number {x} has {len(row)} tags.")
 
         return True
+
+    def _convert_data_types(self, rows: List[List[Any]], schema: Schema) -> None:
+        """ Converts the values in rows of data for this loop, in place, to the types their tags have in the schema. """
+
+        full_tags = [f"{self.category}.{tag}" for tag in self._tags]
+        # Each distinct value need only be converted once, unless a subclass might convert it differently
+        #  each time, or a tag isn't in the schema, which is warned about
+        if type(schema) is Schema and all(tag.lower() in schema.schema for tag in full_tags) \
+                and all(type(row) is list and len(row) == len(full_tags) for row in rows):
+            pynmrstar_parser.convert_rows(rows, full_tags, schema.convert_tag)
+        else:
+            for row in rows:
+                for tag_id, datum in enumerate(row):
+                    row[tag_id] = schema.convert_tag(full_tags[tag_id], datum)
 
     def add_data(
             self,
@@ -575,17 +579,7 @@ class Loop(object):
 
         # Auto convert data types if option set
         if convert_data_types:
-            schema = utils.get_schema(schema)
-            full_tags = [f"{self.category}.{tag}" for tag in self._tags]
-            # Each distinct value need only be converted once, unless a subclass might convert it differently
-            #  each time, or a tag isn't in the schema, which is warned about
-            if type(schema) is Schema and all(tag.lower() in schema.schema for tag in full_tags) \
-                    and all(type(row) is list for row in pending_data):
-                pynmrstar_parser.convert_rows(pending_data, full_tags, schema.convert_tag)
-            else:
-                for row in pending_data:
-                    for tag_id, datum in enumerate(row):
-                        row[tag_id] = schema.convert_tag(full_tags[tag_id], datum)
+            self._convert_data_types(pending_data, utils.get_schema(schema))
 
         # Add the data at the very end to ensure that errors are caught before we mutate the data
         self.data.extend(pending_data)
@@ -748,8 +742,8 @@ class Loop(object):
                 if self.data != other.data:
 
                     # Check data of loops
-                    self_data = sorted(deepcopy(self.data))
-                    other_data = sorted(deepcopy(other.data))
+                    self_data = sorted(self.data)
+                    other_data = sorted(other.data)
 
                     if self_data != other_data:
                         diffs.append(f"\t\tLoop data does not match for loop with category '{self.category}'.")
@@ -1227,9 +1221,32 @@ class Loop(object):
             my_schema = utils.get_schema(schema)
 
             # Check the data
-            for row_num, row in enumerate(self.data):
-                for pos, datum in enumerate(row):
-                    errors.extend(my_schema.val_type(f"{self.category}.{self._tags[pos]}", datum, category=category))
+            full_tags = [f"{self.category}.{tag}" for tag in self._tags]
+
+            # Check each distinct value of a column once, unless a subclass might check them differently.
+            #  Position of a column -> value -> errors, for the columns with errors. The errors are None for a column
+            #  which has values other than strings, as those have to be checked one at a time.
+            if type(my_schema) is Schema and all(len(row) == len(full_tags) for row in self.data):
+                to_report: Dict[int, Optional[Dict[Optional[str], List[str]]]] = {}
+                for pos, column in enumerate(zip(*self.data)):
+                    distinct = _distinct_text(column)
+                    if distinct is None:
+                        to_report[pos] = None
+                        continue
+                    found = {_: my_schema.val_type(full_tags[pos], _, category=category) for _ in distinct}
+                    if any(found.values()):
+                        to_report[pos] = found
+
+                # The errors are in the order of the rows
+                if to_report:
+                    for row in self.data:
+                        for pos, known in to_report.items():
+                            errors.extend(my_schema.val_type(full_tags[pos], row[pos], category=category)
+                                          if known is None else known[row[pos]])
+            else:
+                for row in self.data:
+                    for pos, datum in enumerate(row):
+                        errors.extend(my_schema.val_type(full_tags[pos], datum, category=category))
 
         if validate_star:
             num_cols = len(self._tags)

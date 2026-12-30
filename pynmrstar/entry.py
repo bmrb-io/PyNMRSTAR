@@ -766,6 +766,11 @@ class Entry(object):
         # tag_prefix -> tag -> original value -> mapped value
         mapping: dict = {}
 
+        # The start of every key which is looked up in the mapping. Nothing refers to most loop tags, so there is no
+        #  need to store all of their values.
+        referred_to = {f"{_['Foreign Table']}.{_['Foreign Column']}" for _ in my_schema.schema.values()
+                       if _.get('Foreign Table')}
+
         # id() of a saveframe -> its original number, and the one it has been given
         local_ids: Dict[int, Tuple[Any, Any]] = {}
 
@@ -921,9 +926,16 @@ class Entry(object):
                         # Make sure the tags have the proper capitalization
                         loop.tags[x] = tag_schema['Tag field']
 
+                        # (If a row is too short, go through them all the same, to raise the IndexError)
+                        mapping_key = f'{loop.category[1:]}.{tag}'
+                        store = mapping_key in referred_to or any(len(row) <= x for row in loop.data)
+                        if not store and loop.data and tag_schema['lclSfIdFlg'] != 'Y':
+                            continue
+
                         for row in loop.data:
                             # We don't re-map loop IDs, but we should still store them
-                            mapping[f'{loop.category[1:]}.{tag}.{row[x]}'] = row[x]
+                            if store:
+                                mapping[f'{mapping_key}.{row[x]}'] = row[x]
 
                             if tag_schema['lclSfIdFlg'] == 'Y':
                                 # If it's an Entry_ID tag, set it that way
@@ -944,6 +956,9 @@ class Entry(object):
                                         row[x] = str(parent_id_value)
                                     else:
                                         row[x] = parent_id_value
+
+        # The saveframes by name, once a label has to be looked up. None are renamed from here on.
+        frames_by_name: Optional[Dict[str, 'saveframe_mod.Saveframe']] = None
 
         # Now fix any other references
         for saveframe in self:
@@ -983,8 +998,10 @@ class Entry(object):
                     names = [f'{saveframe.tag_prefix}.{_[0]}'.lower() for _ in saveframe.tags]
                     id_tag = id_tag_for(f'{saveframe.tag_prefix}.{tag[0]}'.lower(), names)
                     if id_tag is not None:
+                        if frames_by_name is None:
+                            frames_by_name = self.frame_dict
                         try:
-                            target_id = self.get_saveframe_by_name(str(tag[1])[1:]).get_tag('ID')[0]
+                            target_id = frames_by_name[str(tag[1])[1:]].get_tag('ID')[0]
                         except (KeyError, IndexError):
                             logger.warning(f'Missing frame {tag[1]} pointed to by {saveframe.tag_prefix}.{tag[0]}')
                         else:
@@ -1074,8 +1091,10 @@ class Entry(object):
                                                    f"Foreign saveframe: {tag_schema['Foreign Table']}"
                                                    f".{tag_schema['Foreign Column']}")
                                 continue
+                            if frames_by_name is None:
+                                frames_by_name = self.frame_dict
                             try:
-                                target_id = self.get_saveframe_by_name(row[x][1:]).get_tag('ID')[0]
+                                target_id = frames_by_name[row[x][1:]].get_tag('ID')[0]
                             except (KeyError, IndexError):
                                 logger.warning(f"Missing frame {row[x]} pointed to by {loop.category}.{tag}")
                             else:

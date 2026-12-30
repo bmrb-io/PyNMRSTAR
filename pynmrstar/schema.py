@@ -7,7 +7,7 @@ from datetime import date
 from functools import lru_cache
 from io import StringIO
 from pathlib import Path
-from typing import Union, List, Optional, Any, Dict, IO, Set
+from typing import Union, List, Optional, Any, Dict, IO, Set, Tuple
 
 from pynmrstar import definitions, utils
 from pynmrstar._internal import _dictionary_version, _interpret_file, load_dictionary, local_dictionary, \
@@ -43,6 +43,10 @@ class Schema(object):
        a schema for you. If you do need a specific schema version, you can
        create an object of this class and then pass it to the methods
        which allow the specification of a schema. """
+
+    # What _get_order_index() last worked out. Set on the class so that schemas pickled by an earlier version, and
+    # subclasses which don't call __init__(), have it too.
+    _order_index: Optional[Tuple[List[str], Dict[str, int], Dict[str, List[str]]]] = None
 
     def __init__(self, schema_file: Union[str, Path, IO] = None, version: str = None) -> None:
         """Initialize a BMRB schema.
@@ -688,8 +692,48 @@ class Schema(object):
             return [f"The tag '{tag}' is improperly capitalized but otherwise valid. Should be '{capitalized_tag}'."]
         return []
 
+    def _get_order_index(self) -> Tuple[List[str], Dict[str, int], Dict[str, List[str]]]:
+        """ Returns a copy of schema_order, the position in it of each tag, and the tags in it with each prefix (in
+        lowercase, and including the period).
+
+        They are worked out again if schema_order is not what it was the last time. It is a public attribute, so it may
+        have been changed other than by add_tag(). Comparing it to the copy takes microseconds."""
+
+        index = self._order_index
+        if index is None or index[0] != self.schema_order:
+            order = list(self.schema_order)
+            positions: Dict[str, int] = {}
+            prefixes: Dict[str, List[str]] = {}
+            for position, tag in enumerate(order):
+                positions.setdefault(tag, position)
+                category, period, _ = tag.lower().partition('.')
+                if period:
+                    prefixes.setdefault(category + period, []).append(tag)
+            # Assigned all at once, so that another thread can't see part of it
+            index = self._order_index = (order, positions, prefixes)
+        return index
+
+    def _tags_with_prefix(self, prefix: str) -> List[str]:
+        """ Returns the tags of a category, in the order of the schema. The prefix must end with a period, and its case
+        doesn't matter."""
+
+        prefix = prefix.lower()
+        # The index only has what comes before the first period of a tag
+        if prefix.find('.') != len(prefix) - 1:
+            return [tag for tag in self.schema_order if tag.lower().startswith(prefix)]
+        return list(self._get_order_index()[2].get(prefix, ()))
+
     def tag_key(self, x) -> int:
         """ Helper function to figure out how to sort the tags."""
+
+        # This is called for every tag being sorted, so rather than compare all of schema_order to what was indexed,
+        #  check that the tag is still where the index has it.
+        index = self._order_index
+        if index is None or len(index[0]) != len(self.schema_order):
+            index = self._get_order_index()
+        position = index[1].get(x)
+        if position is not None and self.schema_order[position] == x:
+            return position
 
         try:
             return self.schema_order.index(x)

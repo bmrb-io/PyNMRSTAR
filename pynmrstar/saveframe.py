@@ -199,52 +199,51 @@ class Saveframe(object):
                 self._name = kwargs['saveframe_name']
 
             # Make sure it is a valid category
-            if self._category not in [x["SFCategory"] for x in schema.values()]:
+            category_tags = [x for x in schema.values() if x["SFCategory"] == self._category]
+            if not category_tags:
                 raise ValueError(f"The saveframe category '{self._category}' was not found in the dictionary.")
 
-            s = sorted(schema.values(), key=lambda _: float(_["Dictionary sequence"]))
+            category_tags.sort(key=lambda _: float(_["Dictionary sequence"]))
 
             loops_added = []
 
-            for item in s:
-                if item["SFCategory"] == self._category:
+            for item in category_tags:
+                # It is a tag in this saveframe
+                if item["Loopflag"] == "N":
 
-                    # It is a tag in this saveframe
-                    if item["Loopflag"] == "N":
-
-                        ft = utils.format_tag(item["Tag"])
-                        # Set the value for sf_category and sf_framecode
-                        if ft == "Sf_category":
-                            self.add_tag(item["Tag"], self._category)
-                        elif ft == "Sf_framecode":
-                            self.add_tag(item["Tag"], self.name)
-                        # If the tag is the entry ID tag, set the entry ID
-                        elif item["entryIdFlg"] == "Y":
-                            self.add_tag(item["Tag"], kwargs['entry_id'])
-                        else:
-                            tag_value = None
-                            if kwargs['default_values']:
-                                if item['default value'] not in definitions.NULL_VALUES:
-                                    tag_value = item['default value']
-                            # Unconditional add
-                            if kwargs['all_tags']:
-                                self.add_tag(item["Tag"], tag_value)
-                            # Conditional add
-                            else:
-                                if item["public"] != "I":
-                                    self.add_tag(item["Tag"], tag_value)
-
-                    # It is a contained loop tag
+                    ft = utils.format_tag(item["Tag"])
+                    # Set the value for sf_category and sf_framecode
+                    if ft == "Sf_category":
+                        self.add_tag(item["Tag"], self._category)
+                    elif ft == "Sf_framecode":
+                        self.add_tag(item["Tag"], self.name)
+                    # If the tag is the entry ID tag, set the entry ID
+                    elif item["entryIdFlg"] == "Y":
+                        self.add_tag(item["Tag"], kwargs['entry_id'])
                     else:
-                        cat_formatted = utils.format_category(item["Tag"])
-                        if cat_formatted not in loops_added:
-                            loops_added.append(cat_formatted)
-                            try:
-                                self.add_loop(loop_mod.Loop.from_template(cat_formatted,
-                                                                          all_tags=kwargs['all_tags'],
-                                                                          schema=schema_obj))
-                            except ValueError:
-                                pass
+                        tag_value = None
+                        if kwargs['default_values']:
+                            if item['default value'] not in definitions.NULL_VALUES:
+                                tag_value = item['default value']
+                        # Unconditional add
+                        if kwargs['all_tags']:
+                            self.add_tag(item["Tag"], tag_value)
+                        # Conditional add
+                        else:
+                            if item["public"] != "I":
+                                self.add_tag(item["Tag"], tag_value)
+
+                # It is a contained loop tag
+                else:
+                    cat_formatted = utils.format_category(item["Tag"])
+                    if cat_formatted not in loops_added:
+                        loops_added.append(cat_formatted)
+                        try:
+                            self.add_loop(loop_mod.Loop.from_template(cat_formatted,
+                                                                      all_tags=kwargs['all_tags'],
+                                                                      schema=schema_obj))
+                        except ValueError:
+                            pass
             return
 
         elif 'saveframe_name' in kwargs:
@@ -735,21 +734,17 @@ class Saveframe(object):
         schema = utils.get_schema(schema)
         tag_prefix: str = self.tag_prefix.lower() + '.'
 
-        for item in schema.schema_order:
-
-            # The tag is in the loop
-            if item.lower().startswith(tag_prefix):
-
-                try:
-                    # Unconditional add
-                    if all_tags:
+        for item in schema._tags_with_prefix(tag_prefix):
+            try:
+                # Unconditional add
+                if all_tags:
+                    self.add_tag(item, None)
+                # Conditional add
+                else:
+                    if schema.schema[item.lower()]["public"] != "I":
                         self.add_tag(item, None)
-                    # Conditional add
-                    else:
-                        if schema.schema[item.lower()]["public"] != "I":
-                            self.add_tag(item, None)
-                except ValueError:
-                    pass
+            except ValueError:
+                pass
 
         if recursive:
             for loop in self._loops:

@@ -14,7 +14,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest ]
         python-version: [ '3.11', '3.12', '3.13', '3.14' ]
         include:
           - os: ubuntu-22.04
@@ -22,13 +22,6 @@ jobs:
           - os: ubuntu-22.04
             python-version: '3.9'
           - os: ubuntu-22.04
-            python-version: '3.8'
-
-          - os: macos-latest
-            python-version: '3.10'
-          - os: macos-latest
-            python-version: '3.9'
-          - os: macos-latest
             python-version: '3.8'
 
           - os: windows-latest
@@ -40,8 +33,6 @@ jobs:
 
           # Free-threaded Python, which runs the module without the GIL
           - os: ubuntu-latest
-            python-version: '3.14t'
-          - os: macos-latest
             python-version: '3.14t'
           - os: windows-latest
             python-version: '3.14t'
@@ -63,14 +54,14 @@ jobs:
       - name: Run tests
         run: python3 -m pynmrstar.unit_tests
 
-  # The tests of the Rust code itself, which among other things compare the SIMD code
+  # The tests of the Rust code itself (run on macOS by macos_tests), which among other things compare the SIMD code
   #  each architecture uses (SSE2 on Intel, NEON on ARM) with the portable code
   rust_tests:
     name: Rust tests on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest ]
     steps:
       - uses: actions/checkout@v4
       # The tests are linked with Python, though they don't run any
@@ -87,6 +78,77 @@ jobs:
       # The code used where there is no SIMD implementation, or on a Python whose lists and
       #  strings can't be read and written in place
       - name: Run tests of the portable code
+        run: cargo test --release
+        env:
+          RUSTFLAGS: --cfg pynmrstar_portable
+
+  # Everything the jobs above do, for macOS, in a single job. GitHub is often short of macOS
+  #  runners, and cancels jobs which wait too long for one, so only ask for one of them.
+  macos_tests:
+    name: Testing on macos-latest with all Python versions
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Each version is put on the PATH ahead of those above it. 3.14 has to come after 3.14t, which
+      #  may also provide a "python3.14", and the last one is the "python3" the Rust tests link with.
+      - name: Setup python versions
+        uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.8
+            3.9
+            3.10
+            3.11
+            3.12
+            3.14t
+            3.14
+            3.13
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      # Tests every version even if one fails, and then lists those which failed
+      - name: Install package and run tests with each Python version
+        shell: bash
+        run: |
+          test_version() {
+            local python="python$1"
+            echo "::group::Install package with Python $1"
+            "$python" -m pip install -e .
+            local installed=$?
+            echo "::endgroup::"
+            [ "$installed" -eq 0 ] || return 1
+
+            # Check that this is the version it should be, and that the GIL stays disabled if it is free-threaded
+            "$python" -c "
+          import sys, sysconfig, pynmrstar
+          free_threaded = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
+          version = '%d.%d' % sys.version_info[:2] + ('t' if free_threaded else '')
+          assert version == '$1', 'expected Python $1 but got ' + version
+          assert not free_threaded or not sys._is_gil_enabled(), 'importing pynmrstar enabled the GIL'
+          " || return 1
+
+            "$python" -m pynmrstar.unit_tests
+          }
+
+          failed=""
+          for version in 3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.14t; do
+            if ! test_version "$version"; then
+              echo "::error::Failed with Python $version"
+              failed="$failed $version"
+            fi
+          done
+
+          if [ -n "$failed" ]; then
+            echo "Failed with Python:$failed"
+            exit 1
+          fi
+          echo "Passed with every Python version"
+      - name: Run Rust tests
+        if: ${{ !cancelled() }}
+        run: cargo test --release
+      - name: Run Rust tests of the portable code
+        if: ${{ !cancelled() }}
         run: cargo test --release
         env:
           RUSTFLAGS: --cfg pynmrstar_portable

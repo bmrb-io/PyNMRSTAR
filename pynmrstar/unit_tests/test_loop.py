@@ -1007,6 +1007,20 @@ loop_
         tmp_loop3.sort_rows("tag1", key=custom_key)
         self.assertEqual(tmp_loop3.data, [["a", "1"], ["b", "2"], ["c", "3"]])
 
+    def test_compare_ignores_row_order(self):
+        """ The rows are compared in sorted order, but neither loop is changed. """
+
+        first = Loop.from_scratch('_Test')
+        first.add_tag(['A', 'B'])
+        second = copy(first)
+        first.data = [['2', 'b'], ['1', 'a'], ['3', 'c']]
+        second.data = [['3', 'c'], ['2', 'b'], ['1', 'a']]
+        self.assertEqual(first.compare(second), [])
+        self.assertEqual(first.data, [['2', 'b'], ['1', 'a'], ['3', 'c']])
+        self.assertEqual(second.data, [['3', 'c'], ['2', 'b'], ['1', 'a']])
+        second.data[0][1] = 'd'
+        self.assertEqual(len(first.compare(second)), 1)
+
     def test_validate_row_width_mismatch(self):
         """Test validate catches row width mismatches."""
         tmp_loop = Loop.from_scratch(category="_test")

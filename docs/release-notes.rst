@@ -1,6 +1,20 @@
 Release notes
 =============
 
+3.6.5
+~~~~~
+
+Minor improvements:
+
+- Creating an entry with :py:meth:`pynmrstar.Entry.from_template` is about eight times as fast, and
+  :py:meth:`pynmrstar.Entry.normalize` is about three times as fast for an entry created that way. The ``from_template()``
+  and ``sort_tags()`` methods of :py:class:`pynmrstar.Saveframe` and :py:class:`pynmrstar.Loop` are faster as well. What
+  they return is unchanged.
+- Validating is faster, most of all for entries with a lot of data: :py:meth:`pynmrstar.Entry.validate` and
+  :py:meth:`pynmrstar.Entry.validate_full` are at least three times as fast for a 7 MB entry. What they report is unchanged.
+- :py:meth:`pynmrstar.Entry.normalize` is about twice as fast for large entries. ``add_missing_tags()``, comparing loops which
+  differ, and :py:meth:`pynmrstar.Entry.from_database` with ``convert_data_types=True`` are faster as well.
+
 3.6.4
 ~~~~~
 

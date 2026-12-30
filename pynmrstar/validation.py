@@ -11,10 +11,10 @@ it, suppress it, or render it in its own format.
 import enum
 import re
 from functools import lru_cache
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from pynmrstar import definitions
-from pynmrstar._internal import _non_ascii_error
+from pynmrstar._internal import _distinct_text, _non_ascii_error
 from pynmrstar.schema import _is_valid_date
 
 __all__ = ['Severity', 'ValidationIssue']
@@ -1055,38 +1055,18 @@ def check_frame_codes(entry, schema, profile: str, metadata_only: bool = True) -
     the same signature.
     """
 
-    issues: List[ValidationIssue] = []
-    scope = _MetadataScope(schema, metadata_only)
     names = {saveframe.name for saveframe in entry}
 
-    def examine(value: Any, **location) -> None:
-        if not isinstance(value, str) or not value.startswith('$'):
-            return
-        if value[1:] not in names:
-            issues.append(ValidationIssue(
-                Severity.ERROR, 'value.dangling_framecode',
-                f"'{location['tag']}' refers to saveframe '{_shown(value[1:])}', which does not exist.",
-                value=value, **location))
+    def examine(item: _Value) -> List[ValidationIssue]:
+        if not isinstance(item.value, str) or not item.value.startswith('$') or item.value[1:] in names:
+            return []
+        return [ValidationIssue(
+            Severity.ERROR, 'value.dangling_framecode',
+            f"'{item.tag}' refers to saveframe '{_shown(item.value[1:])}', which does not exist.",
+            saveframe=item.saveframe, category=item.category, tag=item.tag,
+            loop=item.loop, row=item.row, value=item.value)]
 
-    for saveframe in entry:
-        category = _saveframe_category(schema, saveframe)
-
-        for tag, value in saveframe.tags:
-            full_tag = f'{saveframe.tag_prefix}.{tag}'
-            if scope.free(full_tag):
-                examine(value, saveframe=saveframe.name, category=category, tag=full_tag)
-
-        for loop in saveframe:
-            if not scope.loop(loop.category):
-                continue
-            for position, tag in enumerate(loop.tags):
-                full_tag = f'{loop.category}.{tag}'
-                for number, row in enumerate(loop.data):
-                    if position < len(row):
-                        examine(row[position], saveframe=saveframe.name, category=category,
-                                tag=full_tag, loop=loop.category, row=number)
-
-    return issues
+    return _examine_values(entry, schema, _MetadataScope(schema, metadata_only), examine)
 
 
 def check_sample_saveframe(entry, schema, profile: str) -> List[ValidationIssue]:
@@ -1157,14 +1137,23 @@ class _Value(NamedTuple):
     value: Any
 
 
-def _values(entry, schema, scope: '_MetadataScope') -> Iterator[_Value]:
-    """Every value in scope in an entry, saveframe tags and loop values alike.
+def _examine_values(entry, schema, scope: '_MetadataScope',
+                    examine: Callable[[_Value], List[ValidationIssue]]) -> List[ValidationIssue]:
+    """The findings ``examine`` has for each value in scope in an entry,
+    saveframe tags and loop values alike.
 
-    The per-value checks below all want the same walk over the same subset --
-    the whole entry, or with a metadata-only scope just what the historical
+    The per-value checks all want the same walk over the same subset -- the
+    whole entry, or with a metadata-only scope just what the historical
     validator loads into its database, which never includes a chemical shift.
     Iterating in one place keeps them in step.
+
+    Whether ``examine`` finds anything may only depend on the tag and the value.
+    That is what allows a column of a loop to be passed over once each distinct
+    value in it has been found to be fine, which is much faster than examining
+    every row: columns repeat their values, and few have anything to report.
     """
+
+    issues: List[ValidationIssue] = []
 
     for saveframe in entry:
         category = _saveframe_category(schema, saveframe)
@@ -1172,17 +1161,24 @@ def _values(entry, schema, scope: '_MetadataScope') -> Iterator[_Value]:
         for tag, value in saveframe.tags:
             full_tag = f'{saveframe.tag_prefix}.{tag}'
             if scope.free(full_tag):
-                yield _Value(saveframe.name, category, full_tag, None, None, value)
+                issues.extend(examine(_Value(saveframe.name, category, full_tag, None, None, value)))
 
         for loop in saveframe:
             if not scope.loop(loop.category):
                 continue
             for position, tag in enumerate(loop.tags):
                 full_tag = f'{loop.category}.{tag}'
+                distinct = _distinct_text(row[position] for row in loop.data if position < len(row))
+                if distinct is not None and not any(
+                        examine(_Value(saveframe.name, category, full_tag, loop.category, None, value))
+                        for value in distinct):
+                    continue
                 for number, row in enumerate(loop.data):
                     if position < len(row):
-                        yield _Value(saveframe.name, category, full_tag,
-                                     loop.category, number, row[position])
+                        issues.extend(examine(_Value(saveframe.name, category, full_tag,
+                                                     loop.category, number, row[position])))
+
+    return issues
 
 
 def _measured(value: str) -> str:
@@ -1224,20 +1220,18 @@ def check_charset(entry, schema, profile: str, metadata_only: bool = True) -> Li
     the same signature.
     """
 
-    issues: List[ValidationIssue] = []
-
-    for item in _values(entry, schema, _MetadataScope(schema, metadata_only)):
+    def examine(item: _Value) -> List[ValidationIssue]:
         if item.value is None:
-            continue
+            return []
         text = str(item.value)
         if text.isascii():
-            continue
-        issues.append(ValidationIssue(
+            return []
+        return [ValidationIssue(
             Severity.ERROR, 'value.non_ascii', _non_ascii_error(item.tag, _shown(text)),
             saveframe=item.saveframe, category=item.category, tag=item.tag,
-            loop=item.loop, row=item.row, value=item.value))
+            loop=item.loop, row=item.row, value=item.value)]
 
-    return issues
+    return _examine_values(entry, schema, _MetadataScope(schema, metadata_only), examine)
 
 
 def check_empty_rows(entry, schema, profile: str, metadata_only: bool = True) -> List[ValidationIssue]:
@@ -1315,17 +1309,15 @@ def check_data_values(entry, schema, profile: str, metadata_only: bool = True) -
     the same signature.
     """
 
-    issues: List[ValidationIssue] = []
-
-    for item in _values(entry, schema, _MetadataScope(schema, metadata_only)):
+    def examine(item: _Value) -> List[ValidationIssue]:
         if item.value in definitions.NULL_VALUES:
-            continue
+            return []
         enumeration = schema.enumerations.get(item.tag.lower())
         if enumeration is None or not enumeration['closed']:
-            continue
+            return []
         value = _measured(str(item.value))
         if value in enumeration['values']:
-            continue
+            return []
 
         capitalized = enumeration['folded'].get(value.lower())
         details: Dict[str, Any] = {}
@@ -1338,11 +1330,11 @@ def check_data_values(entry, schema, profile: str, metadata_only: bool = True) -
             check = 'value.not_in_enumeration'
             message = f"Value '{_shown(value)}' of '{item.tag}' is not one of the values the dictionary allows."
 
-        issues.append(ValidationIssue(
+        return [ValidationIssue(
             Severity.ERROR, check, message, saveframe=item.saveframe, category=item.category,
-            tag=item.tag, loop=item.loop, row=item.row, value=item.value, details=details))
+            tag=item.tag, loop=item.loop, row=item.row, value=item.value, details=details)]
 
-    return issues
+    return _examine_values(entry, schema, _MetadataScope(schema, metadata_only), examine)
 
 
 #: The ISO date shape the historical validator's ``TypeChecker`` insists on.
@@ -1503,10 +1495,10 @@ def check_data_types(entry, schema, profile: str, metadata_only: bool = True) ->
     the same signature.
     """
 
-    issues: List[ValidationIssue] = []
     types: Dict[str, tuple] = {}
 
-    for item in _values(entry, schema, _MetadataScope(schema, metadata_only)):
+    def examine(item: _Value) -> List[ValidationIssue]:
+        issues: List[ValidationIssue] = []
         folded = item.tag.lower()
         if folded not in types:
             tag_data = schema.schema.get(folded)
@@ -1519,7 +1511,7 @@ def check_data_types(entry, schema, profile: str, metadata_only: bool = True) ->
                                                          tag_data.get('Nullable') is not False)
         kind, size, bmrb_type, pattern, nullable = types[folded]
         if kind is None:
-            continue
+            return issues
 
         if item.value in definitions.NULL_VALUES:
             if not nullable:
@@ -1528,7 +1520,7 @@ def check_data_types(entry, schema, profile: str, metadata_only: bool = True) ->
                     f"Tag '{item.tag}' in saveframe '{item.saveframe}' may not be null.",
                     saveframe=item.saveframe, category=item.category, tag=item.tag,
                     loop=item.loop, row=item.row, value=item.value))
-            continue
+            return issues
 
         value = _measured(str(item.value))
         shown = _shown(value)
@@ -1574,4 +1566,6 @@ def check_data_types(entry, schema, profile: str, metadata_only: bool = True) ->
                 severity, check, message, saveframe=item.saveframe, category=item.category,
                 tag=item.tag, loop=item.loop, row=item.row, value=item.value, details=details))
 
-    return issues
+        return issues
+
+    return _examine_values(entry, schema, _MetadataScope(schema, metadata_only), examine)
