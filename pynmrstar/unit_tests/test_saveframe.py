@@ -9,7 +9,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from pynmrstar import Saveframe, Loop, definitions, Entry
+from pynmrstar import Saveframe, Loop, Schema, definitions, Entry
 from pynmrstar.exceptions import InvalidStateError
 
 our_path = os.path.dirname(os.path.realpath(__file__))
@@ -186,6 +186,19 @@ class TestSaveframe(unittest.TestCase):
         sf = Saveframe.from_template("assigned_chemical_shifts", default_values=True)
         # Just verify it doesn't error - some tags may have default values
         self.assertIsNotNone(sf)
+
+    def test_add_missing_tags_follows_schema_order(self):
+        """ Tags are added for the saveframe's prefix alone, whatever order the schema has been put in. """
+
+        schema = Schema()
+        for all_tags in (True, False):
+            expected = [_.split('.')[1] for _ in schema.schema_order if _.startswith('_Citation.') and
+                        (all_tags or schema.schema[_.lower()]['public'] != 'I')]
+            frame = Saveframe.from_scratch('test', '_Citation')
+            frame.add_tag('Sf_framecode', 'test')
+            frame.add_missing_tags(schema=schema, all_tags=all_tags)
+            self.assertEqual(sorted(_[0] for _ in frame.tags), sorted(expected))
+            schema.schema_order.reverse()
 
     def test_from_template_invalid_category(self):
         """from_template with an invalid category raises ValueError."""

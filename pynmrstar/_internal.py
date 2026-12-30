@@ -12,7 +12,7 @@ from gzip import GzipFile
 from importlib.metadata import version
 from io import StringIO, BytesIO
 from pathlib import Path
-from typing import Dict, Union, IO, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Union, IO, List, Optional, Set, Tuple
 from urllib.error import URLError
 
 import pynmrstar
@@ -60,6 +60,19 @@ def _get_comments(_comment_cache: Dict[str, Dict[str, str]] = {}) -> Dict[str, D
     _comment_cache.update(comments)
 
     return _comment_cache
+
+
+def _distinct_text(values: Iterable[Any]) -> Optional[Set[Optional[str]]]:
+    """ The distinct values of a column of a loop, or None if any of them is something other than a string or None.
+    (Other values can be equal without being written the same way, such as 1 and True, or Decimal('1.5') and
+    Decimal('1.50').)
+
+    The same values are repeated so often that it is much faster to check each of these than every value. """
+
+    values = list(values)
+    if not {str, type(None)}.issuperset(map(type, values)):
+        return None
+    return set(values)
 
 
 def _json_serialize(obj: object) -> str:
@@ -175,10 +188,7 @@ def _get_entry_from_database(entry_num: Union[str, int],
                 cur_tag = each_saveframe.tag_prefix + "." + tag[0]
                 tag[1] = schema.convert_tag(cur_tag, tag[1])
             for loop in each_saveframe:
-                for row in loop.data:
-                    for pos in range(0, len(row)):
-                        category = loop.category + "." + loop.tags[pos]
-                        row[pos] = schema.convert_tag(category, row[pos])
+                loop._convert_data_types(loop.data, schema)
 
     return ent
 

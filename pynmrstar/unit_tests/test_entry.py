@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
+import json
 import os
 import random
 import unittest
+import zlib
 from copy import deepcopy as copy
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 from pynmrstar import Entry, Saveframe, Loop, Schema, Severity, repair, utils
 from pynmrstar.exceptions import ParsingError
@@ -1425,6 +1430,78 @@ class TestEntry(unittest.TestCase):
         self.assertEqual([_.tag for _ in issues], ['_Entry_author.Middle_initials'])
         self.assertEqual(issues[0].details['type'], 'code')
         author.data[0][initials] = '.'
+
+    def test_validation_reports_every_row(self):
+        """ Columns are checked by their distinct values, but what is reported must be what checking every value in
+        turn gives, in the same order. """
+
+        class EachValue(Schema):
+            """ Loop.validate() checks every value when given a subclass. """
+
+        loop = max(self.file_entry.get_loops_by_category('_Atom_chem_shift'), key=lambda _: len(_.data))
+        val, atom, seq = (loop.tag_index(_) for _ in ('Val', 'Atom_ID', 'Seq_ID'))
+        for row in (3, 7, 200):
+            loop.data[row][val] = 'not a number'
+        loop.data[5][atom] = '$missing'
+        loop.data[7][atom] = 'caf\u00e9'
+        # Values which are equal but are not written the same way
+        loop.data[8][seq], loop.data[9][seq], loop.data[10][seq] = 1, True, Decimal('1.0')
+        loop.data[11][seq] = None
+
+        errors = self.file_entry.validate()
+        self.assertEqual(errors, self.file_entry.validate(schema=EachValue()))
+        self.assertEqual(sum("'not a number'" in _ for _ in errors), 3)
+        self.assertEqual(sum("'True'" in _ for _ in errors), 1)
+
+        def found(check):
+            return [(_.row, _.value) for _ in self.file_entry.validate_full()
+                    if _.check == check and _.loop == '_Atom_chem_shift']
+
+        self.assertEqual(found('value.not_a_float'), [(_, 'not a number') for _ in (3, 7, 200)])
+        self.assertEqual(found('value.dangling_framecode'), [(5, '$missing')])
+        self.assertEqual(found('value.non_ascii'), [(7, 'caf\u00e9')])
+        self.assertEqual(found('value.not_an_integer'), [(9, True), (10, Decimal('1.0'))])
+
+    def test_normalize_short_row(self):
+        """ A row with too few values is an error, even if nothing refers to the tag it has no value for. """
+
+        loop = max(self.file_entry.get_loops_by_category('_Atom_chem_shift'), key=lambda _: len(_.data))
+        # Put a tag which nothing refers to, and which isn't an ID, last
+        loop.remove_tag([_ for _ in loop.tags if _ in ('Entry_ID', 'Assigned_chem_shift_list_ID')])
+        loop.data[4].pop()
+        # It is raised before the references are gone through, which is what logs warnings
+        with mock.patch('pynmrstar.entry.logger') as logger:
+            self.assertRaises(IndexError, self.file_entry.normalize)
+        logger.warning.assert_not_called()
+
+    def test_from_database_convert_data_types(self):
+        """ The types are those which reading the same entry from a file gives. """
+
+        def fetch(entry, **kwargs):
+            response = zlib.compress(json.dumps(entry.get_json(serialize=False)).encode())
+            with mock.patch('pynmrstar._internal._get_url_reliably', return_value=response):
+                return Entry.from_database(15000, convert_data_types=True, **kwargs)
+
+        converted = fetch(self.file_entry)
+        expected = Entry.from_file(sample_file_location, convert_data_types=True)
+        self.assertEqual(repr(converted.get_json(serialize=False)), repr(expected.get_json(serialize=False)))
+        types = {type(_) for frame in converted for loop in frame for row in loop for _ in row}
+        self.assertTrue({int, Decimal, str, type(None)} <= types)
+        self.assertIs(type(converted.get_tag('_Entry.Submission_date')[0]), date)
+
+        # A loop with a tag which isn't in the schema, and one with a row which is too short, are still converted
+        loop = max(self.file_entry.get_loops_by_category('_Atom_chem_shift'), key=lambda _: len(_.data))
+        loop.add_tag('Not_in_the_schema', update_data=True)
+        loop.data[0][-1] = '1'
+        other = self.file_entry.get_loops_by_category('_Entity_comp_index')[0]
+        other.data[0].pop()
+        converted = fetch(self.file_entry)
+        new_loop = max(converted.get_loops_by_category('_Atom_chem_shift'), key=lambda _: len(_.data))
+        self.assertEqual(new_loop.data[0][-1], '1')
+        self.assertIs(type(new_loop['Val'][0]), Decimal)
+        new_other = converted.get_loops_by_category('_Entity_comp_index')[0]
+        self.assertEqual(len(new_other.data[0]), len(other.data[0]))
+        self.assertIs(type(new_other.data[0][new_other.tag_index('ID')]), int)
 
     def test_validate_full_null_reported_once(self):
         """A null value-mandatory tag breaks the profile's rule and NOT NULL

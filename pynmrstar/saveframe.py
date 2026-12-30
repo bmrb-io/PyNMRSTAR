@@ -734,21 +734,17 @@ class Saveframe(object):
         schema = utils.get_schema(schema)
         tag_prefix: str = self.tag_prefix.lower() + '.'
 
-        for item in schema.schema_order:
-
-            # The tag is in the loop
-            if item.lower().startswith(tag_prefix):
-
-                try:
-                    # Unconditional add
-                    if all_tags:
+        for item in schema._tags_with_prefix(tag_prefix):
+            try:
+                # Unconditional add
+                if all_tags:
+                    self.add_tag(item, None)
+                # Conditional add
+                else:
+                    if schema.schema[item.lower()]["public"] != "I":
                         self.add_tag(item, None)
-                    # Conditional add
-                    else:
-                        if schema.schema[item.lower()]["public"] != "I":
-                            self.add_tag(item, None)
-                except ValueError:
-                    pass
+            except ValueError:
+                pass
 
         if recursive:
             for loop in self._loops:
