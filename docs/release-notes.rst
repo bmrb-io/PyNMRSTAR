@@ -1,6 +1,16 @@
 Release notes
 =============
 
+3.6.5
+~~~~~
+
+Minor improvements:
+
+- Creating an entry with :py:meth:`pynmrstar.Entry.from_template` is about eight times as fast, and
+  :py:meth:`pynmrstar.Entry.normalize` is about three times as fast for an entry created that way. The ``from_template()``
+  and ``sort_tags()`` methods of :py:class:`pynmrstar.Saveframe` and :py:class:`pynmrstar.Loop` are faster as well. What
+  they return is unchanged.
+
 3.6.4
 ~~~~~
 

@@ -412,19 +412,9 @@ class Loop(object):
         if not category.endswith("."):
             category = category + "."
 
-        tags = []
-
-        for item in schema.schema_order:
-            # The tag is in the loop
-            if item.lower().startswith(category.lower()):
-
-                # Unconditional add
-                if all_tags:
-                    tags.append(item)
-                # Conditional add
-                else:
-                    if schema.schema[item.lower()]["public"] != "I":
-                        tags.append(item)
+        tags = schema._tags_with_prefix(category)
+        if not all_tags:
+            tags = [tag for tag in tags if schema.schema[tag.lower()]["public"] != "I"]
         if len(tags) == 0:
             raise InvalidStateError(f"The tag prefix '{category}' has no corresponding tags in the dictionary.")
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
+import copy
 import os
+import pickle
 import shutil
 import tempfile
 import unittest
 
 from io import StringIO
 
-from pynmrstar import Schema, definitions
+from pynmrstar import Entry, Loop, Saveframe, Schema, definitions
 from pynmrstar._internal import load_dictionary, packaged_dictionary_version
 
 reference = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "reference_files")
@@ -335,3 +337,90 @@ class TestSchema(unittest.TestCase):
         self.assertTrue(schema.schema)
         self.assertFalse(schema.enumerations)
         self.assertFalse(schema.saveframe_categories)
+
+    def _check_order(self, schema):
+        """ Checks what is looked up in the index of the tag order against searching schema_order. """
+
+        for tag in schema.schema_order[::97] + schema.schema_order[-3:]:
+            self.assertEqual(schema.tag_key(tag), schema.schema_order.index(tag))
+        for unknown in ('_Not_a.Tag', '_entry.id', 'ID'):
+            self.assertNotIn(unknown, schema.schema_order)
+            self.assertEqual(schema.tag_key(unknown), len(schema.schema_order) + abs(hash(unknown)))
+
+        for prefix in ('_Citation_author.', '_CITATION_author.', '_Entry.', '_Test_category.'):
+            expected = [_ for _ in schema.schema_order if _.lower().startswith(prefix.lower())]
+            public = [_ for _ in expected if schema.schema[_.lower()]['public'] != 'I']
+            for all_tags, tags in ((True, expected), (False, public)):
+                if tags:
+                    self.assertEqual(Loop._get_tags_from_schema(prefix, schema=schema, all_tags=all_tags), tags)
+                else:
+                    self.assertRaises(ValueError, Loop._get_tags_from_schema, prefix, schema=schema, all_tags=all_tags)
+
+    def test_order_index(self):
+        """ schema_order is public, so what is looked up must be right however it has been changed. """
+
+        schema = Schema()
+        self._check_order(schema)
+
+        schema.add_tag('_Citation_author.Test_tag', 'INTEGER', True, 'citations', True, after='_Citation_author.Ordinal')
+        self._check_order(schema)
+        self.assertEqual(schema.tag_key('_Citation_author.Test_tag'), schema.tag_key('_Citation_author.Ordinal') + 1)
+        schema.add_tag('_Test_category.ID', 'INTEGER', True, 'citations', True)
+        self._check_order(schema)
+
+        order = schema.schema_order
+        # Changes which leave it the same length, then ones which don't
+        order[0], order[-1] = order[-1], order[0]
+        self._check_order(schema)
+        order.reverse()
+        self._check_order(schema)
+        order.remove('_Citation_author.Ordinal')
+        self._check_order(schema)
+        order.insert(0, order[500])
+        self._check_order(schema)
+        schema.schema_order = sorted(order)
+        self._check_order(schema)
+
+        # Whether a tag is public is not part of the index
+        schema.schema['_citation_author.given_name']['public'] = 'I'
+        self._check_order(schema)
+        self.assertNotIn('Given_name', Loop.from_template('_Citation_author', schema=schema).tags)
+
+    def test_order_index_is_not_shared(self):
+        """ One schema's index is not used for another, and changing a returned list doesn't change the index. """
+
+        schema, other = Schema(), Schema()
+        tags = Loop._get_tags_from_schema('_Citation_author', schema=schema, all_tags=True)
+        Loop._get_tags_from_schema('_Citation_author', schema=schema, all_tags=True).clear()
+        self.assertEqual(Loop._get_tags_from_schema('_Citation_author', schema=schema, all_tags=True), tags)
+
+        schema.add_tag('_Citation_author.Test_tag', 'INTEGER', True, 'citations', True)
+        self._check_order(schema)
+        self._check_order(other)
+        self.assertIn('Test_tag', Loop.from_template('_Citation_author', schema=schema).tags)
+        self.assertNotIn('Test_tag', Loop.from_template('_Citation_author', schema=other).tags)
+
+        # A copy has its own, and so does a schema pickled before there was an index
+        for copied in (copy.deepcopy(schema), pickle.loads(pickle.dumps(schema))):
+            copied.schema_order.reverse()
+            self._check_order(copied)
+        self._check_order(schema)
+        old = pickle.loads(pickle.dumps(schema))
+        del old.__dict__['_order_index']
+        self._check_order(old)
+
+    def test_from_template_follows_schema(self):
+        """ Saveframe tags are in "Dictionary sequence" order, whatever order the schema has them in. """
+
+        schema = Schema()
+        expected = str(Entry.from_template('test', all_tags=True, default_values=True, schema=schema))
+        schema.schema = dict(reversed(list(schema.schema.items())))
+        self.assertEqual(str(Entry.from_template('test', all_tags=True, default_values=True, schema=schema)), expected)
+
+        before = Saveframe.from_template('citations', all_tags=True, schema=schema).tags
+        schema.schema['_citation.title']['Dictionary sequence'] = '1'
+        after = Saveframe.from_template('citations', all_tags=True, schema=schema).tags
+        self.assertEqual(after[0][0], 'Title')
+        self.assertEqual(sorted(_[0] for _ in after), sorted(_[0] for _ in before))
+
+        self.assertRaises(ValueError, Saveframe.from_template, 'not_a_category', schema=schema)
